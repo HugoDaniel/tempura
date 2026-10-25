@@ -1,0 +1,46 @@
+
+> @mr_hugo/tempura@0.1.0 prepack
+> npm run build
+
+
+> @mr_hugo/tempura@0.1.0 build
+> npm run build:wasm && npm run build:types
+
+
+> @mr_hugo/tempura@0.1.0 build:wasm
+> cd ../.. && tools/zt wasm
+
+
+> @mr_hugo/tempura@0.1.0 build:types
+> tsc
+
+npm notice
+npm notice 📦  @mr_hugo/tempura@0.1.0
+npm notice Tarball Contents
+npm notice 7.0kB LICENSE
+npm notice 4.5kB README.md
+npm notice 2.3kB package.json
+npm notice 11.5kB src/blobs.js
+npm notice 17.8kB src/index.js
+npm notice 10.2kB src/ops.js
+npm notice 8.8kB src/types.js
+npm notice 1.4MB tempura.wasm
+npm notice 2.7kB types/blobs.d.ts
+npm notice 665B types/blobs.d.ts.map
+npm notice 10.1kB types/index.d.ts
+npm notice 1.9kB types/index.d.ts.map
+npm notice 5.5kB types/ops.d.ts
+npm notice 3.4kB types/ops.d.ts.map
+npm notice 8.0kB types/types.d.ts
+npm notice 2.3kB types/types.d.ts.map
+npm notice Tarball Details
+npm notice name: @mr_hugo/tempura
+npm notice version: 0.1.0
+npm notice filename: mr_hugo-tempura-0.1.0.tgz
+npm notice package size: 530.6 kB
+npm notice unpacked size: 1.5 MB
+npm notice shasum: 8e174da63f36d25f4c34b422ae87523c6365cb5a
+npm notice integrity: sha512-xchdmeYQXIZR9[...]8MxLgO5/7kYlA==
+npm notice total files: 16
+npm notice
+mr_hugo-tempura-0.1.0.tgz

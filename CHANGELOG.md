@@ -19,9 +19,10 @@ it.
 - **Zig** — the public module (`src/root.zig`, imported as `tempura`) with the
   document, time, SMF, IT, edit, export and residue parts. Minimum Zig 0.16.0.
 - **wasm / npm** — `tempura.wasm` (wasm32-freestanding, `ReleaseSmall`,
-  `rdynamic`) and the ESM package `tempura` with generated TypeScript
-  declarations. Node 20 or newer. Subpaths: `tempura`, `tempura/ops`,
-  `tempura/blobs`, `tempura/tempura.wasm`.
+  `rdynamic`) and the ESM package `@mr_hugo/tempura` with generated TypeScript
+  declarations. Node 20 or newer. Subpaths: `@mr_hugo/tempura`,
+  `@mr_hugo/tempura/ops`, `@mr_hugo/tempura/blobs`,
+  `@mr_hugo/tempura/tempura.wasm`.
 
 The four frozen surfaces are unchanged from E3 and remain append-only:
 `Diag.Code` ordinals, the residue payloads, the three wasm blobs (`'TPTL'`,

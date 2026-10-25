@@ -1,5 +1,5 @@
 {
-  "name": "tempura",
+  "name": "@mr_hugo/tempura",
   "version": "0.1.0",
   "type": "module",
   "description": "JS glue for tempura.wasm — the timeline as a value: SJON documents, .mid and .it",
@@ -26,7 +26,8 @@
     "directory": "npm/tempura"
   },
   "publishConfig": {
-    "registry": "https://git.hugodaniel.com/api/packages/hugo/npm/"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "engines": {
     "node": ">=20"

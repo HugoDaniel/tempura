@@ -53,6 +53,7 @@ const DOC = `(timeline :title "exports" :length 2bar)
 `;
 
 test('publishable: ESM, side-effect free, ships the wasm + types + license', () => {
+  assert.equal(pkg.name, '@mr_hugo/tempura', 'the public package name is scoped to mr_hugo');
   assert.equal(pkg.type, 'module');
   assert.equal(pkg.sideEffects, false);
   assert.ok(pkg.version, 'has a version');
@@ -68,18 +69,19 @@ test('publishable: ESM, side-effect free, ships the wasm + types + license', () 
   // one there is worse than none.
   assert.ok(existsSync(fromRoot('README.md')), 'README.md exists on disk');
   const readme = readFileSync(fromRoot('README.md'), 'utf8');
-  assert.match(readme, /^# tempura$/m, 'the README names the package');
-  assert.match(readme, /tempura\/tempura\.wasm/, 'and says where the wasm bytes come from');
+  assert.match(readme, /^# @mr_hugo\/tempura$/m, 'the README names the package');
+  assert.match(
+    readme,
+    /@mr_hugo\/tempura\/tempura\.wasm/,
+    'and says where the wasm bytes come from',
+  );
   assert.equal(pkg.exports['.'].types, './types/index.d.ts');
 });
 
-test('publishConfig points the publish at the self-hosted registry', () => {
+test('publishConfig publishes the scoped package publicly to npm', () => {
   assert.ok(pkg.publishConfig, 'has a publishConfig');
-  assert.match(
-    pkg.publishConfig.registry,
-    /^https:\/\/git\.hugodaniel\.com\/api\/packages\/hugo\/npm\/$/,
-    'registry is the Gitea per-owner npm endpoint (trailing slash required)',
-  );
+  assert.equal(pkg.publishConfig.access, 'public');
+  assert.equal(pkg.publishConfig.registry, 'https://registry.npmjs.org/');
 });
 
 test('the three subpath exports point at runtime files on disk', () => {
@@ -100,15 +102,15 @@ test('the three subpath exports point at runtime files on disk', () => {
 });
 
 test('public API resolves through the package name (self-reference)', async () => {
-  const mod = await import('tempura');
+  const mod = await import('@mr_hugo/tempura');
   assert.equal(typeof mod.Tempura, 'function');
   assert.equal(typeof mod.Tempura.load, 'function');
 
-  const opsMod = await import('tempura/ops');
+  const opsMod = await import('@mr_hugo/tempura/ops');
   assert.equal(typeof opsMod.retime, 'function');
   assert.equal(typeof opsMod.insertNote, 'function');
 
-  const blobs = await import('tempura/blobs');
+  const blobs = await import('@mr_hugo/tempura/blobs');
   assert.equal(typeof blobs.decodeTimeline, 'function');
   assert.equal(typeof blobs.decodePlayhead, 'function');
   assert.equal(typeof blobs.decodeDiagnostics, 'function');

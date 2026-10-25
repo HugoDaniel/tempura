@@ -7,12 +7,12 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import * as blobs from 'tempura/blobs';
-import { Tempura } from 'tempura';
-import * as ops from 'tempura/ops';
+import * as blobs from '@mr_hugo/tempura/blobs';
+import { Tempura } from '@mr_hugo/tempura';
+import * as ops from '@mr_hugo/tempura/ops';
 
 const require = createRequire(import.meta.url);
-const wasmPath = require.resolve('tempura/tempura.wasm');
+const wasmPath = require.resolve('@mr_hugo/tempura/tempura.wasm');
 const wasm = new WebAssembly.Module(readFileSync(wasmPath));
 const doc = readFileSync(new URL('./doc.sjon', import.meta.url), 'utf8');
 

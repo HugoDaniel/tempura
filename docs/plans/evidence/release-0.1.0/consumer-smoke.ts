@@ -1,9 +1,9 @@
 // TypeScript consumer: the package resolves, the public class type-checks,
 // and the position-map declaration is reachable from the blobs subpath.
-import type { PositionMap } from 'tempura/blobs';
-import { Tempura } from 'tempura';
-import type { Diagnostic, Kind, Timeline } from 'tempura';
-import * as ops from 'tempura/ops';
+import type { PositionMap } from '@mr_hugo/tempura/blobs';
+import { Tempura } from '@mr_hugo/tempura';
+import type { Diagnostic, Kind, Timeline } from '@mr_hugo/tempura';
+import * as ops from '@mr_hugo/tempura/ops';
 
 export async function check(wasm: WebAssembly.Module, doc: string): Promise<void> {
   const t: Tempura = await Tempura.load(wasm, doc);

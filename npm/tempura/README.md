@@ -1,4 +1,4 @@
-# tempura
+# @mr_hugo/tempura
 
 JS glue for **tempura.wasm** — the timeline as a value: one
 [SJON](https://git.hugodaniel.com/hugo/SJON) document, `(timeline …)`, as the
@@ -16,42 +16,35 @@ Source and issues: <https://github.com/HugoDaniel/tempura>.
 
 ## Install
 
-`tempura` publishes to a self-hosted registry, and it's unscoped (no per-scope
-route), so point npm at the registry for this install:
+Publish and install the scoped package from npm:
 
 ```sh
-npm install tempura --registry=https://git.hugodaniel.com/api/packages/hugo/npm/
-```
-
-Or persist it in a project `.npmrc`:
-
-```ini
-registry=https://git.hugodaniel.com/api/packages/hugo/npm/
+npm install @mr_hugo/tempura
 ```
 
 ## You supply the wasm bytes
 
 The package ships `tempura.wasm`, but nothing here fetches it for you — you pass
 the bytes (or a compiled `WebAssembly.Module`) to `Tempura.load`. Resolve the
-shipped binary via the `tempura/tempura.wasm` subpath:
+shipped binary via the `@mr_hugo/tempura/tempura.wasm` subpath:
 
 ```js
 // Browser (bundler) — import the asset URL, then fetch it. Use your
 // bundler's URL suffix/loader: Vite/webpack `?url`, esbuild `file`, …
-import wasmUrl from 'tempura/tempura.wasm?url';
+import wasmUrl from '@mr_hugo/tempura/tempura.wasm?url';
 const wasm = await fetch(wasmUrl).then((r) => r.arrayBuffer());
 ```
 
 ```js
 // Node
 import { readFileSync } from 'node:fs';
-const wasm = readFileSync(new URL(import.meta.resolve('tempura/tempura.wasm')));
+const wasm = readFileSync(new URL(import.meta.resolve('@mr_hugo/tempura/tempura.wasm')));
 ```
 
 ## A document in, answers out
 
 ```js
-import { Tempura } from 'tempura';
+import { Tempura } from '@mr_hugo/tempura';
 
 const t = await Tempura.load(wasm, documentText);
 if (!t.ok) console.warn(t.diagnostics); // spans into the document's own text
@@ -90,7 +83,7 @@ gated in this package's tests, both kinds, against the native build.
 ## Editing
 
 ```js
-import * as ops from 'tempura/ops';
+import * as ops from '@mr_hugo/tempura/ops';
 
 const { actions } = t.plan(ops.retime({ sel: ops.sel({ kinds: ['note'] }), delta: 46126080 }));
 // `actions` is the plan as SJON edit actions — show it, diff it, edit it
@@ -105,7 +98,7 @@ A plan the engine refused is the empty action list `[]` with the reason in
 
 ## The blobs
 
-`tempura/blobs` exports the four decoders for a host that drives the `tpr_*`
+`@mr_hugo/tempura/blobs` exports the four decoders for a host that drives the `tpr_*`
 exports itself through `t.exports`: `decodeTimeline` (`'TPTL'`),
 `decodePlayhead` (`'TPPH'`), `decodeMap` (`'TPMP'`) and `decodeDiagnostics`
 (`'TPDG'`). They mirror `src/TprAbi.zig`, which is the format's definition.

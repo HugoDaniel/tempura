@@ -31,9 +31,8 @@ zig-out/bin/tempura check-residue piece.it   # and here is why it could
 
 ## Install
 
-- **npm** (self-hosted registry):
-  `npm install tempura --registry=https://git.hugodaniel.com/api/packages/hugo/npm/`
-  — see `npm/tempura/README.md` for the wasm-bytes handoff.
+- **npm**: `npm install @mr_hugo/tempura` — see `npm/tempura/README.md` for the
+  wasm-bytes handoff.
 - **Zig**: declare the package and import the `tempura` module; SJON 1.5.0 is
   fetched from the pinned archive. Zig 0.16.0 or newer.
 - **CLI**: `tools/zt cli` builds `zig-out/bin/tempura`.

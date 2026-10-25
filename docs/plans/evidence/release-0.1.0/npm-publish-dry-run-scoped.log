@@ -1,0 +1,218 @@
+landing: /Users/hugo/Dev/tempura/npm/tempura/test/fixtures/scores/native.pacer (890 bytes)
+landing: /Users/hugo/Dev/tempura/npm/tempura/test/fixtures/scores/native.pacer.map.json (1185 bytes)
+landing: /Users/hugo/Dev/tempura/npm/tempura/test/fixtures/scores/native.pacer.doc.sjon (1185 bytes)
+landing: /Users/hugo/Dev/tempura/npm/tempura/test/fixtures/scores/native-velocity.pacer (1188 bytes)
+landing: /Users/hugo/Dev/tempura/npm/tempura/test/fixtures/scores/native-velocity.pacer.map.json (1447 bytes)
+landing: /Users/hugo/
+> @mr_hugo/tempura@0.1.0 build:sjon-wasm
+> cd ../.. && tools/zt sjon-wasm
+
+
+> @mr_hugo/tempura@0.1.0 build:pacer-wasm
+> node scripts/build-pacer-wasm.mjs
+
+
+> @mr_hugo/pacer@0.1.0 build:wasm
+> cd ../.. && zig build wasm
+
+
+> @mr_hugo/pacer@0.1.0 build:wasm-copy
+> node -e "require('node:fs').copyFileSync('../../zig-out/bin/pacer.wasm','pacer.wasm')"
+
+pacer.wasm: @mr_hugo/pacer@0.1.0 0c4433c51d8c57d5193da0a8c002ed7636531f13 — sha256 5a6d5316241f6c210970a652a1c030dfbc983f28855c2f9cafe773c365eb097a
+
+> @mr_hugo/tempura@0.1.0 test
+> node --test
+
+✔ the magics are the four-character codes read little-endian (0.400083ms)
+✔ 'TPTL': every list the derivation has, and the bar table's shape (21.001625ms)
+✔ 'TPTL': a document with no sections, cues or lanes omits those sections (19.600417ms)
+✔ 'TPTL': a section this decoder predates is skipped by its length (0.241042ms)
+✔ 'TPTL': a wrong magic or version is a throw, not a wrong timeline (0.27725ms)
+✔ 'TPPH': a position, its cue pair, its section tail and a tracker row (15.281167ms)
+✔ 'TPPH': a refusal carries the guard and no position at all (8.608291ms)
+✔ 'TPDG': the stage, the severity, the code ordinal, the span, the message (9.1595ms)
+✔ 'TPDG': an empty zone decodes to no diagnostics (0.110917ms)
+✔ corpus parity: edit-bind (31.71575ms)
+✔ corpus parity: edit-bound-it-cell (25.399ms)
+✔ corpus parity: edit-bound-it-shared (7.210458ms)
+✔ corpus parity: edit-bound-it-shared-allowed (8.006125ms)
+✔ corpus parity: edit-bound-materialize (7.68875ms)
+✔ corpus parity: edit-bound-smf-pair (6.006708ms)
+✔ corpus parity: edit-bound-smf-step (6.793292ms)
+✔ corpus parity: edit-duplicate (4.58425ms)
+✔ corpus parity: edit-ease (4.145583ms)
+✔ corpus parity: edit-insert (5.324542ms)
+✔ corpus parity: edit-insert-meter (3.641125ms)
+✔ corpus parity: edit-insert-meter-off-bar (3.262125ms)
+✔ corpus parity: edit-insert-tempo (3.884625ms)
+✔ corpus parity: edit-merge (4.371667ms)
+✔ corpus parity: edit-nudge (3.670583ms)
+✔ corpus parity: edit-quantize (3.168667ms)
+✔ corpus parity: edit-remove (3.491292ms)
+✔ corpus parity: edit-rename (3.308584ms)
+✔ corpus parity: edit-resize (4.421792ms)
+✔ corpus parity: edit-retime (3.715167ms)
+✔ corpus parity: edit-revalue (3.373333ms)
+✔ corpus parity: edit-split (3.228375ms)
+✔ corpus parity: edit-stretch (3.407ms)
+✔ corpus parity: edit-transpose (4.278667ms)
+✔ corpus parity: edit-unbind (3.08725ms)
+✔ corpus parity: edit-velocity (2.965584ms)
+✔ corpus parity: examples-daw (4.122708ms)
+✔ corpus parity: examples-daw-mid (5.14375ms)
+✔ corpus parity: examples-native (12.885375ms)
+✔ corpus parity: examples-tracker (3.78925ms)
+✔ corpus parity: examples-tracker-it (4.039375ms)
+✔ corpus parity: export-512 (6.691125ms)
+✔ corpus parity: export-budget (2.774292ms)
+✔ corpus parity: export-meter-6-8 (2.662292ms)
+✔ corpus parity: export-meter-unsupported (2.940708ms)
+✔ corpus parity: export-quintuplets (2.663959ms)
+✔ corpus parity: export-zero-length (3.688708ms)
+✔ corpus parity: frames-25 (3.043083ms)
+✔ corpus parity: frames-ntsc (2.40575ms)
+✔ corpus parity: frames-tiny (2.365666ms)
+✔ corpus parity: grid-table (2.724458ms)
+✔ corpus parity: it-midi-macros (5.482417ms)
+✔ corpus parity: it-minimal (0.328625ms)
+✔ corpus parity: it-passthrough (0.205209ms)
+✔ corpus parity: it-patterns-masks (0.202875ms)
+✔ corpus parity: loop-wrap-seconds (2.540958ms)
+✔ corpus parity: meter-change (2.63275ms)
+✔ corpus parity: native-curve-cc (3.615ms)
+✔ corpus parity: playhead-sections-cues (2.807417ms)
+✔ corpus parity: positions-units (3.7245ms)
+✔ corpus parity: printer-rule (2.624834ms)
+✔ corpus parity: render-it (2.834083ms)
+✔ corpus parity: render-smf (2.549125ms)
+✔ corpus parity: residue-corrupt (2.716125ms)
+✔ corpus parity: residue-it-exact (3.713ms)
+✔ corpus parity: residue-newer-version (3.557167ms)
+✔ corpus parity: residue-smf-exact (2.551583ms)
+✔ corpus parity: residue-stale-conductor (2.591667ms)
+✔ corpus parity: residue-stale-curve (2.94475ms)
+✔ corpus parity: residue-stale-lane (3.388791ms)
+✔ corpus parity: residue-stale-lane-partial (2.475875ms)
+✔ corpus parity: residue-tail-only (3.052167ms)
+✔ corpus parity: seams-three-segment (2.377375ms)
+✔ corpus parity: seams-three-segment-f64 (2.32075ms)
+✔ corpus parity: skeleton-it (4.204708ms)
+✔ corpus parity: skeleton-smf (2.676542ms)
+✔ corpus parity: smf-format0 (0.187833ms)
+✔ corpus parity: smf-running-status (0.16175ms)
+✔ corpus parity: smf-smpte (2.356792ms)
+✔ corpus parity: smf-vlq-edges (0.199209ms)
+✔ corpus parity: tempo-by-reference-conductor (2.6735ms)
+✔ corpus parity: tempo-three-conductors-it (4.052459ms)
+✔ corpus parity: tempo-three-conductors-native (2.622875ms)
+✔ corpus parity: tempo-three-conductors-smf (2.76225ms)
+✔ corpus parity: tempo-us-vs-qpm (2.410167ms)
+✔ corpus parity: walk-axx (0.197833ms)
+✔ corpus parity: walk-bxx (0.155708ms)
+✔ corpus parity: walk-constant (0.148042ms)
+✔ corpus parity: walk-cxx-past-end (0.14025ms)
+✔ corpus parity: walk-cxx-sbx (0.1335ms)
+✔ corpus parity: walk-runaway (0.138833ms)
+✔ corpus parity: walk-s6x (0.144708ms)
+✔ corpus parity: walk-sdx (0.186292ms)
+✔ corpus parity: walk-sex (0.170875ms)
+✔ corpus parity: walk-skip-end (0.17975ms)
+✔ corpus parity: walk-t0x-slide (0.319584ms)
+✔ corpus parity: walk-txx-memory (0.304083ms)
+✔ what the walk compared, and the closed set of what it could not (0.313959ms)
+✔ publishable: ESM, side-effect free, ships the wasm + types + license (1.531167ms)
+✔ publishConfig publishes the scoped package publicly to npm (0.06225ms)
+✔ the three subpath exports point at runtime files on disk (0.117583ms)
+✔ public API resolves through the package name (self-reference) (1.491625ms)
+✔ version is in lockstep across package.json, build.zig.zon, and root.zig (0.566875ms)
+✔ the wasm declares exactly the frozen tpr_* surface (9.761625ms)
+✔ the wasm imports nothing but SJON plugin dispatch (0.336041ms)
+✔ the handshake: abi version and every cap (41.334167ms)
+✔ load → text → timeline → at → atTick → snap, one document (9.631917ms)
+✔ at(): a clock no map can answer for comes back as a refusal (6.163958ms)
+✔ plan → apply → text, and the plan is held between them (11.10075ms)
+✔ plan(): a refusal is the empty action list, and nothing is held to commit (6.149667ms)
+✔ apply(op): a plan the planner refused never reaches the document (5.725ms)
+✔ apply(actions): the list a plan handed back commits in a fresh instance (9.220708ms)
+✔ apply(actions): a host that struck a line out applies the rest (4.377833ms)
+✔ apply(actions): a list that is not an action list is diagnostics, document intact (3.746208ms)
+✔ plan(): an ask that is not an operation is diagnostics, never a throw (4.442625ms)
+✔ exportScore(): a pacer score, and the velocity switch reaches it (4.195584ms)
+✔ exportScore(): a conducted document whose file is not here yields nothing, and says why (5.468666ms)
+✔ build(): both kinds, and a document with no anchor builds either (7.865875ms)
+✔ loadFile(): a .mid becomes a document in the wasm (6.924459ms)
+✔ attachAnchor(): the bytes are verified, and a mismatch changes nothing (6.804875ms)
+✔ a bad call changes nothing, and an unloaded instance answers empty (5.4015ms)
+✔ a zero-length answer says its own reason, never the previous report (3.723167ms)
+✔ landing: every printed position lands on the tick tempura claims (68.324375ms)
+✔ landing: a position one tick short is caught (the mutation the proof exists for) (1.284084ms)
+✔ scores: every golden skeleton loads clean through pacer.wasm (10.878834ms)
+✔ scores: every golden trigger lands on the tick the exporter claims (7.209833ms)
+✔ map: every fixture records a span in the text and a span in the document (0.628292ms)
+✔ map: the glue decodes the blob and refuses a corrupt one (0.25175ms)
+✔ map: SJON answers both ends, a score node per text span and a document node per doc span (10.503125ms)
+✔ map: the wasm produces the native fixture bindings byte for byte (62.683875ms)
+✔ fresh-instance round trip: a .mid through a second wasm instance (200.709208ms)
+✔ fresh-instance round trip: a .it through a second wasm instance (141.306792ms)
+✔ a document that keeps its anchor by reference says so, and rebuilds once attached (119.588834ms)
+✔ the anchored document a build needs is verified, not assumed (2.783458ms)
+✔ file score: corpus/residue-stale-curve/song.mid — the wasm's is the CLI's (188.624667ms)
+✔ file score: corpus/residue-stale-curve/song.mid --no-hints — the wasm's is the CLI's (127.624417ms)
+✔ file score: corpus/residue-stale-lane/song.mid — the wasm's is the CLI's (120.943208ms)
+✔ file score: the kept hint is what shapes the stale curve, in the wasm too (6.948542ms)
+ℹ tests 137
+ℹ suites 0
+ℹ pass 137
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 579.235459
+
+> @mr_hugo/tempura@0.1.0 prepack
+> npm run build
+
+
+> @mr_hugo/tempura@0.1.0 build
+> npm run build:wasm && npm run build:types
+
+
+> @mr_hugo/tempura@0.1.0 build:wasm
+> cd ../.. && tools/zt wasm
+
+
+> @mr_hugo/tempura@0.1.0 build:types
+> tsc
+
+npm notice
+npm notice 📦  @mr_hugo/tempura@0.1.0
+npm notice Tarball Contents
+npm notice 7.0kB LICENSE
+npm notice 4.5kB README.md
+npm notice 2.3kB package.json
+npm notice 11.5kB src/blobs.js
+npm notice 17.8kB src/index.js
+npm notice 10.2kB src/ops.js
+npm notice 8.8kB src/types.js
+npm notice 1.4MB tempura.wasm
+npm notice 2.7kB types/blobs.d.ts
+npm notice 665B types/blobs.d.ts.map
+npm notice 10.1kB types/index.d.ts
+npm notice 1.9kB types/index.d.ts.map
+npm notice 5.5kB types/ops.d.ts
+npm notice 3.4kB types/ops.d.ts.map
+npm notice 8.0kB types/types.d.ts
+npm notice 2.3kB types/types.d.ts.map
+npm notice Tarball Details
+npm notice name: @mr_hugo/tempura
+npm notice version: 0.1.0
+npm notice filename: mr_hugo-tempura-0.1.0.tgz
+npm notice package size: 530.6 kB
+npm notice unpacked size: 1.5 MB
+npm notice shasum: 8e174da63f36d25f4c34b422ae87523c6365cb5a
+npm notice integrity: sha512-xchdmeYQXIZR9[...]8MxLgO5/7kYlA==
+npm notice total files: 16
+npm notice
+npm notice Publishing to https://registry.npmjs.org/ with tag latest and public access (dry-run)
++ @mr_hugo/tempura@0.1.0
