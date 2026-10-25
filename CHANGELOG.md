@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 — first release candidate (2026-10-25)
+## 0.1.0 — 2026-10-25
 
 tempura is the family's timeline core: one SJON document, `(timeline …)`, is the
 authoritative arrangement of a piece in musical time, and `.mid` / `.it` files
@@ -39,7 +39,7 @@ sha256 package hash: sjon-1.5.0-QUbZyz2SdgClKGQFDvenzv0dXMEtBXbqxzsWEmQLmV12
 
 A clean clone needs no `../SJON` checkout. Consumed with `plugin-exec = false`.
 
-### Verification for this candidate
+### Verification
 
 `tools/zt verify` passes: 1024/1024 Zig tests, 137/137 `node --test` tests with
 zero skips, all 87 corpus cases, the CLI goldens, generated-docs drift, schema

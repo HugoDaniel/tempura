@@ -10,8 +10,9 @@ availability again before publishing. If a different version is chosen, record
 the decision here and update every version spelling together.
 
 R0, R1 and R2 executed and recorded; R3 is PARTIAL (loads and playback measured,
-no tracker or DAW re-save); R4 is prepared; R5 is not executed — the registry has
-no authenticated session on this machine and the manual tag gates are open.
+no tracker or DAW re-save); R4 is prepared; R5 is PARTIAL — the user pushed
+`v0.1.0` to the GitHub `release` remote at `4a9d4fc`, while npm publication is
+blocked by the missing registry session and the manual tag gates remain open.
 
 This plan covers dependency migration, packaging, verification, release notes,
 tagging and publication. The unfinished E4/E5 work is not implicitly part of this
@@ -165,8 +166,10 @@ immutable artifacts ready to publish. No unrelated E4/E5 feature is implied.
 
 ### R5 — publish and verify the public result
 
-- [ ] Push the release commit and `v0.1.0` tag to the recorded destination
-  (`release`, `https://github.com/HugoDaniel/tempura.git`).
+- [x] Push the release commit and `v0.1.0` tag to the recorded destination
+  (`release`, `https://github.com/HugoDaniel/tempura.git`). The tag resolves to
+  `4a9d4fc75153f43d0f603b8effedea9f0c49ccca`; it is a lightweight tag and must
+  not be moved.
 - [ ] Publish the checked npm package using the configured registry; attach the
   selected artifacts, checksums and release notes to the release record.
 - [ ] Query the remote tag and npm metadata; record the resolved commit,
@@ -196,7 +199,7 @@ large binaries separately and record their locations and SHA-256 hashes here.
 | R2 — automated and packed consumers | done | `35d8342` | `tools/zt verify --summary all` exit 0 (also on `35d8342`, `evidence/release-0.1.0/verify-35d8342.log`): 30/30 steps, 1024/1024 Zig tests, Node 137/137 with zero skips, corpus 87/87, wasm 1,416,572 bytes of 1,491,224. `audit-diagnostics` 91/92 covered, 1 pending, 0 missing. `fuzz` 887/887 in 156 s. `conform` runs with libopenmpt 0.8.9 and midicsv 1.1; `smf-smpte` is refused by `csvmidi`'s non-SMPTE header (oracle limit); wiki IT cases are unpinned. Zig package archive fetched and consumed by a minimal project (`tempura 0.1.0` printed; `evidence/release-0.1.0/zig-package-consumer.log`; the archive hash changes with docs because `docs/` is in `.paths`, so no archive hash is claimed here). npm tarball `246536d7…` (530,678 bytes) installed outside the workspace; smoke + `tsc` passed, and both `.mid`/`.it` builds match the native CLI. Logs under `evidence/release-0.1.0/`. |
 | R3 — manual tag checks | partial, open | `35d8342` | libopenmpt 0.8.9 and Schism 20260524 load and render `gate.it`; `openmpt123 --info --message` shows the `;; tempura` tail. Invisibility: `.it` key fields equal, `.mid` `midicsv` rows equal after stripping `Sequencer_specific`. No re-save, no OpenMPT GUI, no IT 2.14/DOSBox, no DAW import. `conformance/CHECKLIST.md`, `PINS.md` updated; `evidence/release-0.1.0/gate/`. |
 | R4 — release candidate | prepared, open | `35d8342` | Notes `CHANGELOG.md`; version lockstep 0.1.0 in `build.zig.zon`, `src/root.zig`, npm manifest and lockfile. Git release destination `release` = `https://github.com/HugoDaniel/tempura.git` (empty, reachable by `git ls-remote`); npm `repository`, `homepage` and `bugs` metadata points there, and both READMEs name it. Final artifacts: CLI `567b72d5…` (9,602,136 B, Debug), wasm `b3827aab…` (1,416,572 B), npm tarball `246536d7…` (530,678 B). Registry availability still unconfirmed because `npm whoami` has no auth. |
-| R5 — publication and fresh installs | blocked | — | Not executed. `npm whoami --registry=https://git.hugodaniel.com/api/packages/hugo/npm/` returns `ENEEDAUTH`; no tag was pushed and no package was published. The manual R3 gates also stay open. |
+| R5 — publication and fresh installs | partial, open | `4a9d4fc` (tag `v0.1.0`) | **Tag pushed by the user** to `release`; `git ls-remote release` resolves `refs/tags/v0.1.0` and `refs/heads/main` to `4a9d4fc75153f43d0f603b8effedea9f0c49ccca`. GitHub Release: not yet created. npm: not published; `npm whoami --registry=https://git.hugodaniel.com/api/packages/hugo/npm/` still returns `ENEEDAUTH`. R3 manual gates still open. |
 
 For each run record date, OS/architecture, tool versions, Tempura commit, SJON
 version/commit/hash, relevant sibling commits, command and working directory,
@@ -221,6 +224,11 @@ Node 26.12.0, npm 11.20.0, working directory `/Users/hugo/Dev/tempura`, animader
   runtime npm package does not depend on it. R5 is left blocked by missing
   registry authentication and the open manual gates rather than inferring a
   pass.
+- 2026-10-25: **The user pushed `v0.1.0` before R3 closed.** The tag is a
+  lightweight tag at `4a9d4fc` and points at the GitHub `release` remote. It is
+  not moved; because the manual residue/DAW gates are still open, the plan
+  remains open and the tag is recorded as the user's explicit publication
+  decision rather than an inferred pass.
 - 2026-10-25: **GitHub is the release remote.** The user chose
   `https://github.com/HugoDaniel/tempura.git`; local remote `release` points
   there, the npm manifest's `repository`/`homepage`/`bugs` fields and both READMEs

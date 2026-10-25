@@ -143,6 +143,7 @@ date.
 | `conformance/` | the oracle matrix, the manual checklist, the version pins |
 | `npm/tempura/` | the ESM glue around `tempura.wasm`, and the parity and landing tests |
 
-The 0.1.0 release candidate is prepared and verified on the recorded source;
-the tag and publication are pending. The code reaches E3 with its freezes
-documented, and the tag is the user's signal to give.
+The 0.1.0 tag `v0.1.0` is pushed to
+`https://github.com/HugoDaniel/tempura` at commit `4a9d4fc`. npm publication
+and the manual residue/DAW gates remain pending. The code reaches E3 with its
+freezes documented.
