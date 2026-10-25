@@ -1,0 +1,195 @@
+landing: 16 fixtures up to date
+r.sjon matches ../pacer/schema/pacer.sjon byte for byte
+wasm-budget: ok — ./.zig-cache/o/c6e5e55eaba041b347d5759b7db0966a/tempura.wasm is 1416572 bytes, 94% of the 1491224-byte ceiling
+timeline-docs: docs/timeline-language.md is current
+cli-golden: CLI output is current
+✔ the magics are the four-character codes read little-endian (0.439625ms)
+✔ 'TPTL': every list the derivation has, and the bar table's shape (25.667458ms)
+✔ 'TPTL': a document with no sections, cues or lanes omits those sections (18.406875ms)
+✔ 'TPTL': a section this decoder predates is skipped by its length (0.211292ms)
+✔ 'TPTL': a wrong magic or version is a throw, not a wrong timeline (0.312167ms)
+✔ 'TPPH': a position, its cue pair, its section tail and a tracker row (21.443334ms)
+✔ 'TPPH': a refusal carries the guard and no position at all (7.862916ms)
+✔ 'TPDG': the stage, the severity, the code ordinal, the span, the message (8.452833ms)
+✔ 'TPDG': an empty zone decodes to no diagnostics (0.116833ms)
+✔ corpus parity: edit-bind (33.353709ms)
+✔ corpus parity: edit-bound-it-cell (10.118792ms)
+✔ corpus parity: edit-bound-it-shared (3.632ms)
+✔ corpus parity: edit-bound-it-shared-allowed (3.491625ms)
+✔ corpus parity: edit-bound-materialize (11.231666ms)
+✔ corpus parity: edit-bound-smf-pair (7.243417ms)
+✔ corpus parity: edit-bound-smf-step (7.339708ms)
+✔ corpus parity: edit-duplicate (6.471375ms)
+✔ corpus parity: edit-ease (4.175416ms)
+✔ corpus parity: edit-insert (3.774291ms)
+✔ corpus parity: edit-insert-meter (3.957375ms)
+✔ corpus parity: edit-insert-meter-off-bar (3.05375ms)
+✔ corpus parity: edit-insert-tempo (5.638542ms)
+✔ corpus parity: edit-merge (3.075917ms)
+✔ corpus parity: edit-nudge (2.9745ms)
+✔ corpus parity: edit-quantize (2.721458ms)
+✔ corpus parity: edit-remove (4.621417ms)
+✔ corpus parity: edit-rename (3.124708ms)
+✔ corpus parity: edit-resize (3.16ms)
+✔ corpus parity: edit-retime (5.246ms)
+✔ corpus parity: edit-revalue (3.038125ms)
+✔ corpus parity: edit-split (2.6995ms)
+✔ corpus parity: edit-stretch (3.063833ms)
+✔ corpus parity: edit-transpose (2.844041ms)
+✔ corpus parity: edit-unbind (4.418208ms)
+✔ corpus parity: edit-velocity (3.044166ms)
+✔ corpus parity: examples-daw (3.617584ms)
+✔ corpus parity: examples-daw-mid (4.851083ms)
+✔ corpus parity: examples-native (12.072542ms)
+✔ corpus parity: examples-tracker (4.4655ms)
+✔ corpus parity: examples-tracker-it (3.818583ms)
+✔ corpus parity: export-512 (5.222083ms)
+✔ corpus parity: export-budget (2.398333ms)
+✔ corpus parity: export-meter-6-8 (2.316375ms)
+✔ corpus parity: export-meter-unsupported (3.268916ms)
+✔ corpus parity: export-quintuplets (2.575042ms)
+✔ corpus parity: export-zero-length (2.366792ms)
+✔ corpus parity: frames-25 (2.713375ms)
+✔ corpus parity: frames-ntsc (2.354875ms)
+✔ corpus parity: frames-tiny (3.408333ms)
+✔ corpus parity: grid-table (2.701042ms)
+✔ corpus parity: it-midi-macros (4.057875ms)
+✔ corpus parity: it-minimal (0.146375ms)
+✔ corpus parity: it-passthrough (0.099375ms)
+✔ corpus parity: it-patterns-masks (0.0985ms)
+✔ corpus parity: loop-wrap-seconds (2.243792ms)
+✔ corpus parity: meter-change (2.269041ms)
+✔ corpus parity: native-curve-cc (4.36275ms)
+✔ corpus parity: playhead-sections-cues (2.423375ms)
+✔ corpus parity: positions-units (2.281917ms)
+✔ corpus parity: printer-rule (2.279291ms)
+✔ corpus parity: render-it (2.609792ms)
+✔ corpus parity: render-smf (3.269208ms)
+✔ corpus parity: residue-corrupt (2.289167ms)
+✔ corpus parity: residue-it-exact (2.559292ms)
+✔ corpus parity: residue-newer-version (3.135ms)
+✔ corpus parity: residue-smf-exact (2.259458ms)
+✔ corpus parity: residue-stale-conductor (3.134792ms)
+✔ corpus parity: residue-stale-curve (2.657292ms)
+✔ corpus parity: residue-stale-lane (2.4155ms)
+✔ corpus parity: residue-stale-lane-partial (2.357166ms)
+✔ corpus parity: residue-tail-only (2.850208ms)
+✔ corpus parity: seams-three-segment (3.10825ms)
+✔ corpus parity: seams-three-segment-f64 (2.143417ms)
+✔ corpus parity: skeleton-it (3.070625ms)
+✔ corpus parity: skeleton-smf (2.573791ms)
+✔ corpus parity: smf-format0 (0.116709ms)
+✔ corpus parity: smf-running-status (0.091708ms)
+✔ corpus parity: smf-smpte (2.356125ms)
+✔ corpus parity: smf-vlq-edges (0.102333ms)
+✔ corpus parity: tempo-by-reference-conductor (3.451292ms)
+✔ corpus parity: tempo-three-conductors-it (3.510125ms)
+✔ corpus parity: tempo-three-conductors-native (2.031708ms)
+✔ corpus parity: tempo-three-conductors-smf (2.042417ms)
+✔ corpus parity: tempo-us-vs-qpm (2.059667ms)
+✔ corpus parity: walk-axx (0.144167ms)
+✔ corpus parity: walk-bxx (0.094042ms)
+✔ corpus parity: walk-constant (0.087125ms)
+✔ corpus parity: walk-cxx-past-end (0.087958ms)
+✔ corpus parity: walk-cxx-sbx (0.080875ms)
+✔ corpus parity: walk-runaway (0.090167ms)
+✔ corpus parity: walk-s6x (0.088917ms)
+✔ corpus parity: walk-sdx (0.09125ms)
+✔ corpus parity: walk-sex (0.078709ms)
+✔ corpus parity: walk-skip-end (0.078708ms)
+✔ corpus parity: walk-t0x-slide (0.087ms)
+✔ corpus parity: walk-txx-memory (0.085417ms)
+✔ what the walk compared, and the closed set of what it could not (0.302958ms)
+✔ publishable: ESM, side-effect free, ships the wasm + types + license (1.35325ms)
+✔ publishConfig publishes the scoped package publicly to npm (0.064375ms)
+✔ the three subpath exports point at runtime files on disk (0.121375ms)
+✔ public API resolves through the package name (self-reference) (0.990334ms)
+✔ version is in lockstep across package.json, build.zig.zon, and root.zig (0.257083ms)
+✔ the wasm declares exactly the frozen tpr_* surface (1.741417ms)
+✔ the wasm imports nothing but SJON plugin dispatch (0.359625ms)
+✔ the handshake: abi version and every cap (39.567084ms)
+✔ load → text → timeline → at → atTick → snap, one document (17.49575ms)
+✔ at(): a clock no map can answer for comes back as a refusal (13.621125ms)
+✔ plan → apply → text, and the plan is held between them (10.725833ms)
+✔ plan(): a refusal is the empty action list, and nothing is held to commit (7.563084ms)
+✔ apply(op): a plan the planner refused never reaches the document (4.809916ms)
+✔ apply(actions): the list a plan handed back commits in a fresh instance (9.0935ms)
+✔ apply(actions): a host that struck a line out applies the rest (4.331334ms)
+✔ apply(actions): a list that is not an action list is diagnostics, document intact (3.767667ms)
+✔ plan(): an ask that is not an operation is diagnostics, never a throw (4.63325ms)
+✔ exportScore(): a pacer score, and the velocity switch reaches it (4.19525ms)
+✔ exportScore(): a conducted document whose file is not here yields nothing, and says why (5.195292ms)
+✔ build(): both kinds, and a document with no anchor builds either (7.235ms)
+✔ loadFile(): a .mid becomes a document in the wasm (7.116666ms)
+✔ attachAnchor(): the bytes are verified, and a mismatch changes nothing (6.94325ms)
+✔ a bad call changes nothing, and an unloaded instance answers empty (5.189208ms)
+✔ a zero-length answer says its own reason, never the previous report (3.792709ms)
+✔ landing: every printed position lands on the tick tempura claims (77.316709ms)
+✔ landing: a position one tick short is caught (the mutation the proof exists for) (1.285083ms)
+✔ scores: every golden skeleton loads clean through pacer.wasm (7.381792ms)
+✔ scores: every golden trigger lands on the tick the exporter claims (4.153792ms)
+✔ map: every fixture records a span in the text and a span in the document (0.462041ms)
+✔ map: the glue decodes the blob and refuses a corrupt one (0.221708ms)
+✔ map: SJON answers both ends, a score node per text span and a document node per doc span (9.839958ms)
+✔ map: the wasm produces the native fixture bindings byte for byte (69.694083ms)
+✔ fresh-instance round trip: a .mid through a second wasm instance (199.52875ms)
+✔ fresh-instance round trip: a .it through a second wasm instance (134.687083ms)
+✔ a document that keeps its anchor by reference says so, and rebuilds once attached (122.882542ms)
+✔ the anchored document a build needs is verified, not assumed (2.970583ms)
+✔ file score: corpus/residue-stale-curve/song.mid — the wasm's is the CLI's (198.741916ms)
+✔ file score: corpus/residue-stale-curve/song.mid --no-hints — the wasm's is the CLI's (121.645542ms)
+✔ file score: corpus/residue-stale-lane/song.mid — the wasm's is the CLI's (123.065916ms)
+✔ file score: the kept hint is what shapes the stale curve, in the wasm too (7.049042ms)
+ℹ tests 137
+ℹ suites 0
+ℹ pass 137
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 574.382208
+verify
++- run test w
+sibling-compose: no animader checkout — TEMPURA_ANIMADER=no-such-animader-checkout, candidate `/Users/hugo/Dev/tempura/no-such-animader-checkout/schema` not found; point the override at a checkout (or check the sibling out) — SKIPPING, nothing composed, nothing claimed
+failed command: ./.zig-cache/o/9608db416b77258677e3104aff887319/test --cache-dir=./.zig-cache --seed=0x60a3e0cc --listen=-
+
+Build Summary: 30/30 steps succeeded; 1024/1024 tests passed
+verify success
++- run test 890 pass (890 total) 2m MaxRSS:904M
+|  +- compile test Debug native cached 43ms MaxRSS:32M
+|     +- options cached
+|     +- options cached
++- run test 119 pass (119 total) 23s MaxRSS:214M
+|  +- compile test Debug native cached 53ms MaxRSS:32M
+|     +- options (reused)
+|     +- options (reused)
++- run exe lint success 305ms
+|  +- compile exe lint Debug native cached 40ms MaxRSS:31M
+|  +- run test 15 pass (15 total) 15ms MaxRSS:3M
+|     +- compile test Debug native cached 40ms MaxRSS:31M
++- run tools/cli_golden.sh success 5s
+|  +- compile exe tempura Debug native cached 47ms MaxRSS:32M
+|     +- options (reused)
++- run exe corpus-runner success 1s
+|  +- compile exe corpus-runner Debug native cached 53ms MaxRSS:32M
+|     +- options (reused)
++- run tools/pacer_schema_drift.sh success 15ms
++- run tools/wasm_budget.sh success 15ms
+|  +- compile exe tempura ReleaseSmall wasm32-freestanding cached 40ms MaxRSS:31M
+|     +- options cached
++- run tools/timeline_docs.sh success 216ms
+|  +- compile exe sjon Debug native cached 54ms MaxRSS:32M
+|     +- options (reused)
++- run exe gen-landing success 463ms
+|  +- compile exe gen-landing Debug native cached 43ms MaxRSS:32M
+|     +- WriteFile . cached
+|     +- options (reused)
++- run sh success 666ms
+   +- install generated to tempura.wasm cached
+   |  +- compile exe tempura ReleaseSmall wasm32-freestanding (+1 more reused dependencies)
+   +- install generated to sjon.wasm cached
+   |  +- compile exe sjon ReleaseSmall wasm32-freestanding cached 36ms MaxRSS:31M
+   |     +- options cached
+   +- install tempura cached
+      +- compile exe tempura Debug native (+1 more reused dependencies)
+
