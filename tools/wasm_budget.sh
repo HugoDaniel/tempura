@@ -25,13 +25,31 @@
 # `tpr_apply` row requires, so the ceiling it implied was not the one
 # this artifact freezes at.
 #
+# It was raised twice, for Tide (docs/plans/tide/README.md) — deliberate
+# edits, not reflexes. The growth is the feature itself: the landmark
+# resolver and relation positions on every slot, the lowering of
+# `(since …)` / `(progress …)` origins, event schedules and shared
+# placements with their bindings, the origin-aware edits with their
+# revision-checked transaction and undo, the four sections the timeline
+# blob gained, and the origins companion beside the position map. None of
+# it is a dependency or a stray table.
+#
+#   measured: 1 469 764 bytes (2026-12-13, with Tide's relations and
+#             origins in; the surface was still growing)
+#   ceiling:  1 650 000 bytes (provisional while the rest of Tide landed)
+#
+#   measured: 1 586 566 bytes (2026-12-13, Tide whole: every slice in,
+#             the acceptance green on it)
+#   ceiling:  1 745 223 bytes (measured + 10 %; raised one commit before
+#             Tide itself lands, so the gate is green on both sides of it)
+#
 # Usage: tools/wasm_budget.sh [path/to/tempura.wasm]
 #        `zig build wasm` first — this script measures, it never builds.
 
 set -e
 cd "$(dirname "$0")/.."
 
-CEILING=1491224
+CEILING=1745223
 WASM="${1:-zig-out/bin/tempura.wasm}"
 
 if [ ! -f "$WASM" ]; then
