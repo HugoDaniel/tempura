@@ -40,7 +40,7 @@ function tickOf(tick) {
 /**
  * A selection, with every field optional — an omitted one is "every".
  * A selection that names lanes is about lane CONTENT, so it never
- * reaches the sections and cues, which are roots.
+ * reaches the sections, cues and placements, which are roots.
  *
  * @param {Selection} [sel]
  * @returns {object}
@@ -158,7 +158,7 @@ export const ease = ({ sel: selection, ease: spec }) => ({
 });
 
 /**
- * Resize a selection: notes take a `dur`, clips a `repeat`.
+ * Resize a selection: notes take a `dur`, clips and placements a `repeat`.
  * @param {{ sel: object, dur?: bigint | number, repeat?: number }} ask
  */
 export const resize = ({ sel: selection, dur, repeat }) => ({
@@ -195,6 +195,21 @@ export const duplicate = ({ sel: selection, delta }) => ({
   op: 'duplicate',
   sel: selection,
   delta: tickOf(delta),
+});
+
+/**
+ * Re-point the relations a selection reaches at another landmark, keeping
+ * every offset as written. `to` is a section's `:name` for a `(start …)`
+ * or an `(end …)`, a cue's `:id` for an `(at-cue …)`; `edge` narrows it
+ * to relations of that edge. A formula lane's origins are reached by
+ * NAMING the lane — it has no content to select.
+ * @param {{ sel: object, to: string, edge?: 'start' | 'end' | 'at-cue' }} ask
+ */
+export const retarget = ({ sel: selection, to, edge }) => ({
+  op: 'retarget',
+  sel: selection,
+  to,
+  ...(edge === undefined ? {} : { edge }),
 });
 
 /**
@@ -267,10 +282,27 @@ export const insertTempo = ({ at, us, qpm, mode }) => ({
 export const insertMeter = ({ at, sig }) => ({ op: 'insert-meter', at: tickOf(at), sig });
 
 /**
- * Rename something, and every reference to it.
- * @param {{ what: 'lane' | 'section' | 'phrase' | 'target' | 'anchor', from: string, to: string }} ask
+ * Rename something, and every reference to it — a landmark's relations, a
+ * lane's binds, a phrase's placements, a target's binds. A cue is renamed by
+ * its `:id` (what an `(at-cue …)` lands on), never by its display `:name`.
+ * @param {{ what: 'lane' | 'section' | 'cue' | 'phrase' | 'target' | 'anchor',
+ *   from: string, to: string }} ask
  */
 export const rename = ({ what, from, to }) => ({ op: 'rename', what, from, to });
+
+/**
+ * Move a `(section …)` declaration to stand directly after (`after`) or
+ * directly before (`before`) another section's. Exactly one of the two.
+ * @param {{ name: string, after: string, before?: undefined } |
+ *   { name: string, before: string, after?: undefined }} ask
+ */
+export const reorder = ({ name, after, before }) => ({
+  op: 'reorder',
+  what: 'section',
+  name,
+  ...(after === undefined ? {} : { after }),
+  ...(before === undefined ? {} : { before }),
+});
 
 /**
  * Bind a lane to an anchor's content: an SMF track/channel (with an

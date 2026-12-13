@@ -1,0 +1,12 @@
+; A section's END, moved through the closing it was written with: `:dur`
+; stays `:dur`, a literal `:until` is re-spelled as a position and never
+; gains a `:dur` beside it (the schema wants exactly one of the two keys),
+; and a relational `:until` keeps its relation and takes the offset that
+; lands where the length asks.
+(timeline :title "closings" :length 8bar)
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+
+(section :name plain :at 0b :dur 4b)
+(section :name fixed :at 4b :until 8b)
+(section :name glued :at 6b :until (end plain 4b))

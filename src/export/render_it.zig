@@ -242,6 +242,15 @@ const Render = struct {
         try self.conductorCells();
 
         var channel: u16 = self.first_channel;
+        try self.renderDeclared(&channel);
+        try self.renderPlaced(&channel);
+        try self.sayInexact();
+
+        return b.finish();
+    }
+
+    /// The declared lanes, each onto the channels it needs.
+    fn renderDeclared(self: *Render, channel: *u16) Error!void {
         for (self.doc.lanes, 0..) |*lane, i| {
             if (!try self.renders(lane)) continue;
             const want: u16 = switch (lane.kind) {
@@ -251,7 +260,7 @@ const Render = struct {
                 )),
                 else => 1,
             };
-            if (channel + want > model.channels) {
+            if (channel.* + want > model.channels) {
                 try self.diags.add(
                     .render_channels_exhausted,
                     .warning,
@@ -266,15 +275,66 @@ const Render = struct {
                 .notes => try self.notesLane(
                     lane,
                     &self.derived.lanes[i],
-                    @intCast(channel),
+                    @intCast(channel.*),
                     @intCast(want),
                 ),
-                .curve => try self.curveLane(lane, &self.derived.lanes[i], @intCast(channel)),
-                .query, .formula => unreachable,
+                .curve => try self.curveLane(lane, &self.derived.lanes[i], @intCast(channel.*)),
+                // `renders` refused the lane, so none of these is here;
+                // an `events` lane is the newest refusal.
+                .query, .formula, .events => {},
             }
-            channel += want;
+            channel.* += want;
         }
+    }
 
+    /// Placement lanes follow the declared ones: a placed NOTES lane takes
+    /// channels of its own, and a curve or events lane rides in the
+    /// residue (a phrase lane names no controller, and a tracker holds no
+    /// point events).
+    fn renderPlaced(self: *Render, channel: *u16) Error!void {
+        for (self.derived.lanes[self.doc.lanes.len..]) |*lane| {
+            switch (lane.kind) {
+                .notes => {
+                    const want: u16 = @max(1, neededVoices(
+                        lane.onsets,
+                        @max(self.opts.voices, 1),
+                    ));
+                    if (channel.* + want > model.channels) {
+                        try self.diags.add(
+                            .render_channels_exhausted,
+                            .warning,
+                            self.placedSpan(lane),
+                            "the placed lane '{s}' needs {d} channel(s) and this module has " ++
+                                "none left of its {d}; its content rides in the residue alone",
+                            .{ lane.name, want, model.channels },
+                        );
+                        continue;
+                    }
+                    var synthetic: Doc.Lane = .{
+                        .name = lane.name,
+                        .kind = .notes,
+                        .target = lane.target,
+                        .range = null,
+                        .binding = null,
+                        .notes = &.{},
+                        .keyframes = &.{},
+                        .clips = &.{},
+                        .query_src = null,
+                        .expr_src = null,
+                        .span = self.placedSpan(lane),
+                    };
+                    try self.notesLane(&synthetic, lane, @intCast(channel.*), @intCast(want));
+                    channel.* += want;
+                },
+                .curve, .events => try self.placedResidue(lane),
+                .query, .formula => {},
+            }
+        }
+    }
+
+    /// The two module-wide counts (an off-grid position, a note that lost
+    /// its cell), said once each.
+    fn sayInexact(self: *Render) Error!void {
         if (self.inexact > 0) try self.diags.add(
             .render_inexact,
             .warning,
@@ -291,8 +351,6 @@ const Render = struct {
                 "holds one note, so the later one was not written and rides in the residue alone",
             .{self.collisions},
         );
-
-        return b.finish();
     }
 
     /// The module's shape: the base's patterns and orders carried over,
@@ -431,6 +489,40 @@ const Render = struct {
         }
     }
 
+    /// The span a placement lane's diagnostic points at: the `(bind …)`
+    /// that placed it.
+    fn placedSpan(self: *const Render, lane: *const derive.LaneIndex) Diag.Span {
+        switch (lane.owner) {
+            .placed => |p| {
+                if (p.place < self.doc.places.len and
+                    p.bind < self.doc.places[p.place].binds.len)
+                {
+                    return self.doc.places[p.place].binds[p.bind].span;
+                }
+            },
+            .lane => {},
+        }
+        return .{ .start = 0, .end = 0 };
+    }
+
+    /// A placement lane a `.it` cannot carry: a curve (a phrase lane names
+    /// no controller) and events (a module holds no points) are
+    /// `residue_only`, with the placed lane named.
+    fn placedResidue(self: *Render, lane: *const derive.LaneIndex) Error!void {
+        const what: []const u8 = switch (lane.kind) {
+            .curve => "a phrase lane names no controller to render onto",
+            .events => "a module holds no point events",
+            else => return,
+        };
+        try self.diags.add(
+            .residue_only,
+            .warning,
+            self.placedSpan(lane),
+            "the placed {t} lane '{s}' rides in the residue alone: {s}",
+            .{ lane.kind, lane.name, what },
+        );
+    }
+
     /// Whether this lane becomes cells, and the diagnostic for every
     /// lane that does not.
     fn renders(self: *Render, lane: *const Doc.Lane) Error!bool {
@@ -445,6 +537,17 @@ const Render = struct {
                     "the {t} lane '{s}' is computed, and a .it holds no query or formula: it " ++
                         "rides in the residue alone",
                     .{ lane.kind, lane.name },
+                );
+                return false;
+            },
+            .events => {
+                try self.diags.add(
+                    .residue_only,
+                    .warning,
+                    lane.span,
+                    "the events lane '{s}' writes point events through a (place …) bind, and a " ++
+                        ".it holds no events: it rides in the residue alone",
+                    .{lane.name},
                 );
                 return false;
             },
@@ -1547,4 +1650,40 @@ test "renderIt: every allocation failure is OutOfMemory, cleanly, with nothing l
             break;
         }
     }
+}
+
+test "renderIt: a placed notes lane takes a channel, a placed curve or events lane is residue" {
+    const gpa = testing.allocator;
+    var fx = try load(gpa,
+        \\(timeline :length 8b :end hold)
+        \\(tempo-point :at 0q :us 500000)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(phrase :name jump :length 4b
+        \\  (lane :name hit :kind notes
+        \\    (note :at 0b :dur 0.25b :key 60 :vel 100))
+        \\  (lane :name return-home :kind curve
+        \\    (keyframe :at 0b :value 0 :ease hold))
+        \\  (lane :name launch :kind events
+        \\    (event :at 0b)))
+        \\(place :phrase jump :at 0b :repeat 1
+        \\  (bind :lane hit :target hitNotes)
+        \\  (bind :lane return-home :target recall)
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    );
+    defer fx.deinit();
+
+    var out = try renderIt(gpa, &fx.doc, &fx.derived, null, .{});
+    defer out.deinit();
+
+    try testing.expectEqual(@as(usize, 1), out.lanes.len);
+    try testing.expectEqualStrings("jump.hit", out.lanes[0].lane);
+    try testing.expectEqual(@as(usize, 2), out.diags.count(.residue_only));
+    var named_curve = false;
+    var named_events = false;
+    for (out.diags.items()) |d| {
+        if (d.code != .residue_only) continue;
+        if (std.mem.indexOf(u8, d.message, "jump.return-home") != null) named_curve = true;
+        if (std.mem.indexOf(u8, d.message, "jump.launch") != null) named_events = true;
+    }
+    try testing.expect(named_curve and named_events);
 }

@@ -45,11 +45,23 @@
 //! which is the shortest decimal that reads back as the same float. An
 //! f32 slot formats AS f32, so `0.2` stays `0.2` rather than becoming
 //! the f64 expansion of an f32.
+//!
+//! **A relation prints as it was written.** A position written against a
+//! landmark — `(start close)`, `(end close -1b)`, `(at-cue accent
+//! 0.25b)` — carries no spelling in the tick it resolved to, and a
+//! literal would be left behind by the next move of its landmark; so the
+//! relation is written back whole, its offset in its own unit and an
+//! omitted one still omitted. The same holds of a section's `:until`,
+//! which is a position, and of a cue's `:id`, printed before the `:name`
+//! it sits beside in the manifest. `Doc` keeps each of them beside the
+//! tick (`Value.zig`) for exactly this.
 
 const std = @import("std");
 const sjon = @import("sjon");
 
 const Schema = @import("../Schema.zig");
+const Pos = @import("../time/Pos.zig");
+const Relations = @import("../time/Relations.zig");
 const TimeMap = @import("../time/TimeMap.zig");
 const Doc = @import("Value.zig");
 const bridge_it = @import("bridge_it.zig");
@@ -161,6 +173,38 @@ pub fn appendCurveKey(
     }
 }
 
+/// A relation as its author wrote it — `(start close)`, `(end close -1b)`,
+/// `(at-cue accent 0.25b)` — appended to `out`, for the caller's `gpa`.
+///
+/// ONE owner. The canonical printer spells a relation here, and so does
+/// the message tail (`residue/it.zig`), which feeds the bytes through its
+/// own escaping; the spelling itself is `Relation.write`'s. Two spellings
+/// would make a tail's `(section …)` a different document from the print's.
+pub fn appendRelation(
+    gpa: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    rel: Doc.Relation,
+) Error!void {
+    var text: std.Io.Writer.Allocating = .init(gpa);
+    defer text.deinit();
+    // An `Allocating` writer fails for exactly one reason, a failed
+    // allocation, which is this function's one error too.
+    rel.write(&text.writer) catch return error.OutOfMemory;
+    return out.appendSlice(gpa, text.written());
+}
+
+/// A position literal as its author wrote it — the number by the rule
+/// every number here takes, in its own unit — appended to `out`. What a
+/// section's `:until` prints: a position, not the tick it resolved to.
+pub fn appendLiteral(gpa: std.mem.Allocator, out: *std.ArrayList(u8), lit: Pos.Literal) Error!void {
+    var buf: [std.fmt.float.bufferSize(.decimal, f64) + 4]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    // `{d}`'s decimal is never wider than the formatter's own bound, and
+    // a unit is at most three letters: the fixed writer cannot fill this.
+    Relations.writeLiteral(&w, lit) catch unreachable;
+    return out.appendSlice(gpa, w.buffered());
+}
+
 const Printer = struct {
     gpa: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -220,11 +264,7 @@ const Printer = struct {
         try self.group(d.cues.len > 0);
         for (d.cues) |c| try self.cue(c);
 
-        try self.group(d.lanes.len > 0);
-        for (d.lanes) |l| {
-            try self.lane(l, 0);
-            try self.raw("\n");
-        }
+        try self.lanesGroup();
 
         try self.group(d.phrases.len > 0);
         for (d.phrases) |ph| try self.phrase(ph);
@@ -237,6 +277,28 @@ const Printer = struct {
             }
             try self.raw(pt.text);
             try self.raw("\n");
+        }
+    }
+
+    /// The lanes group carries the placements too, in the order the
+    /// document wrote them: a place's `lane_offset` counts the lane
+    /// roots before it, so walking `0..=lanes.len` and printing the
+    /// places whose offset is `i` before lane `i` puts them back
+    /// between the same lanes. After the last lane, offset `lanes.len`
+    /// prints.
+    fn lanesGroup(self: *Printer) Error!void {
+        const d = self.doc;
+        try self.group(d.lanes.len > 0 or d.places.len > 0);
+        for (0..d.lanes.len + 1) |i| {
+            for (d.places) |p| {
+                if (p.lane_offset != i) continue;
+                try self.place(p);
+                try self.raw("\n");
+            }
+            if (i < d.lanes.len) {
+                try self.lane(d.lanes[i], 0);
+                try self.raw("\n");
+            }
         }
     }
 
@@ -321,22 +383,45 @@ const Printer = struct {
         try self.raw("])\n");
     }
 
+    /// A `:until` section is closed by the position its author wrote — a
+    /// literal or a relation — and a `:dur` one by its length, as always.
     fn section(self: *Printer, s: Doc.Section) Error!void {
         try self.raw("(section :name ");
         try self.raw(s.name);
         try self.raw(" :at ");
-        try self.pos(s.at);
-        try self.raw(" :dur ");
-        try self.dur(s.dur, s.at);
+        try self.position(s.at, s.at_rel);
+        if (s.until) |until| {
+            try self.raw(" :until ");
+            switch (until) {
+                .literal => |lit| try appendLiteral(self.gpa, self.out, lit),
+                .relation => |rel| try appendRelation(self.gpa, self.out, rel),
+            }
+        } else {
+            try self.raw(" :dur ");
+            try self.dur(s.dur, s.at);
+        }
         try self.raw(")\n");
     }
 
+    /// `:id` first, where the manifest declares it, then the label.
     fn cue(self: *Printer, c: Doc.Cue) Error!void {
-        try self.raw("(cue :name ");
+        try self.raw("(cue");
+        if (c.id) |id| {
+            try self.raw(" :id ");
+            try self.raw(id);
+        }
+        try self.raw(" :name ");
         try self.string(c.name);
         try self.raw(" :at ");
-        try self.pos(c.at);
+        try self.position(c.at, c.at_rel);
         try self.raw(")\n");
+    }
+
+    /// The `:at` of anything placed on the timeline: the relation it was
+    /// written as, or the tick by plan 03's rule.
+    fn position(self: *Printer, at: i64, rel: ?Doc.Relation) Error!void {
+        if (rel) |r| return appendRelation(self.gpa, self.out, r);
+        return self.pos(at);
     }
 
     fn phrase(self: *Printer, ph: Doc.Phrase) Error!void {
@@ -349,6 +434,55 @@ const Printer = struct {
             try self.lane(l, 2);
         }
         try self.raw(")\n");
+    }
+
+    /// One `(place …)`: the phrase, its landing, the repeat when it is not
+    /// one, and one indented bind per line. The closing paren sits on its
+    /// own line, as a phrase's does, so a placement reads as a block.
+    fn place(self: *Printer, p: Doc.Place) Error!void {
+        try self.raw("(place :phrase ");
+        try self.raw(p.phrase);
+        try self.raw(" :at ");
+        try self.position(p.at, p.at_rel);
+        if (p.repeat != 1) {
+            try self.raw(" :repeat ");
+            try self.int(p.repeat);
+        }
+        for (p.binds) |b| {
+            try self.raw("\n  ");
+            try self.bind(b);
+        }
+        // No trailing newline: the lanes group supplies one per form, as
+        // it does for a lane.
+        try self.raw("\n)");
+    }
+
+    /// One `(bind …)`: the lane, its target, and — an events lane's bind
+    /// only — the output it writes and the value the target holds before
+    /// the first event.
+    fn bind(self: *Printer, b: Doc.Bind) Error!void {
+        try self.raw("(bind :lane ");
+        try self.raw(b.lane);
+        try self.raw(" :target ");
+        try self.raw(b.target);
+        if (b.output) |output| {
+            try self.raw(" :output ");
+            try self.raw(@tagName(output));
+        }
+        if (b.idle) |idle| {
+            try self.raw(" :idle ");
+            if (idle.ncomp <= 1) {
+                try self.single(idle.value[0]);
+            } else {
+                try self.raw("[");
+                for (idle.value[0..idle.ncomp], 0..) |v, i| {
+                    if (i > 0) try self.raw(" ");
+                    try self.single(v);
+                }
+                try self.raw("]");
+            }
+        }
+        try self.raw(")");
     }
 
     /// One `(lane …)`. Inside a phrase (`indent > 0`) the lane carries
@@ -404,12 +538,12 @@ const Printer = struct {
 
     /// A lane's children, on their own lines and SORTED BY `:at`.
     ///
-    /// One interleaved stream, not three: a lane reads as the order it
-    /// sounds in. Ties break by kind (note, keyframe, clip) and then by
-    /// the order they were read, so the sort is total and the same value
-    /// always prints the same bytes.
+    /// One interleaved stream, not four: a lane reads as the order it
+    /// sounds in. Ties break by kind (note, keyframe, clip, event) and
+    /// then by the order they were read, so the sort is total and the
+    /// same value always prints the same bytes.
     fn children(self: *Printer, l: Doc.Lane, indent: usize) Error!void {
-        const total = l.notes.len + l.keyframes.len + l.clips.len;
+        const total = l.notes.len + l.keyframes.len + l.clips.len + l.events.len;
         if (total == 0) return;
 
         const order = try self.gpa.alloc(Child, total);
@@ -427,6 +561,10 @@ const Printer = struct {
             order[n] = .{ .at = c.at, .kind = 2, .idx = @intCast(i) };
             n += 1;
         }
+        for (l.events, 0..) |c, i| {
+            order[n] = .{ .at = c.at, .kind = 3, .idx = @intCast(i) };
+            n += 1;
+        }
         std.mem.sort(Child, order, {}, Child.before);
 
         for (order) |c| {
@@ -435,7 +573,8 @@ const Printer = struct {
             switch (c.kind) {
                 0 => try self.note(l.notes[c.idx]),
                 1 => try self.keyframe(l.keyframes[c.idx]),
-                else => try self.clip(l.clips[c.idx]),
+                2 => try self.clip(l.clips[c.idx]),
+                else => try self.event(l.events[c.idx]),
             }
         }
     }
@@ -454,7 +593,7 @@ const Printer = struct {
 
     fn note(self: *Printer, c: Doc.Note) Error!void {
         try self.raw("(note :at ");
-        try self.pos(c.at);
+        try self.position(c.at, c.at_rel);
         try self.raw(" :dur ");
         try self.dur(c.dur, c.at);
         try self.raw(" :key ");
@@ -474,9 +613,16 @@ const Printer = struct {
         try self.raw(")");
     }
 
+    /// A point event: its position and nothing else.
+    fn event(self: *Printer, c: Doc.Event) Error!void {
+        try self.raw("(event :at ");
+        try self.position(c.at, c.at_rel);
+        try self.raw(")");
+    }
+
     fn keyframe(self: *Printer, c: Doc.Keyframe) Error!void {
         try self.raw("(keyframe :at ");
-        try self.pos(c.at);
+        try self.position(c.at, c.at_rel);
         try self.raw(" :value ");
         if (c.ncomp <= 1) {
             try self.single(c.value[0]);
@@ -497,7 +643,7 @@ const Printer = struct {
 
     fn clip(self: *Printer, c: Doc.Clip) Error!void {
         try self.raw("(clip :at ");
-        try self.pos(c.at);
+        try self.position(c.at, c.at_rel);
         try self.raw(" :phrase ");
         try self.raw(c.phrase);
         if (c.repeat != 1) {
@@ -977,6 +1123,157 @@ test "toSjon: an f document round-trips" {
     try expectRoundTrip(gpa, &schema, source);
 }
 
+/// `line` is a line of the print, indentation aside — and the form's own
+/// closing parenthesis ends it, whatever closes after it on the same line.
+fn expectLine(fx: *const Loaded, line: []const u8) !void {
+    var rest: []const u8 = fx.text;
+    while (rest.len > 0) {
+        const eol = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
+        if (std.mem.startsWith(u8, std.mem.trimStart(u8, rest[0..eol], " "), line)) return;
+        rest = rest[@min(eol + 1, rest.len)..];
+    }
+    std.debug.print("\nthe print has no line `{s}`:\n{s}\n", .{ line, fx.text });
+    return error.LineNotPrinted;
+}
+
+test "toSjon: a relation prints as it was written, and reads back as the same document" {
+    // The printer's rule for a tick is `map.spell`'s. For a RELATION the
+    // rule is the author's own text, because the tick alone cannot say
+    // what the position was written against: `(end close -1b)` printed as
+    // a literal would be left behind by the next move of `close`. A
+    // `:until` is a position the same way, and a cue's `:id` is what
+    // names it. The children are written in the order the printer sorts
+    // them into, since the print is a fixed point only from its first pass.
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+
+    const source: [:0]const u8 =
+        \\(timeline :length 16bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(section :name close :at 16b :dur 8b)
+        \\(section :name chorus :at 24b :until 52b)
+        \\(section :name tail :at 40b :until (end chorus))
+        \\(section :name top :at (start chorus) :dur 1b)
+        \\(cue :id accent :name "Drum accent" :at 24b)
+        \\(cue :name "plain" :at (end close -1b))
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (end close -1b) :value 0.0)
+        \\  (keyframe :at (start chorus) :value 1.0)
+        \\  (keyframe :at (at-cue accent 0.25b) :value 0.5))
+        \\(lane :name kick :kind notes
+        \\  (note :at (at-cue accent) :dur 1q :key 60)
+        \\  (clip :at (end chorus -4b) :phrase fill))
+        \\(phrase :name fill :length 1bar
+        \\  (lane :name kick
+        \\    (note :at 0q :dur 1q :key 62)))
+    ;
+    var fx = try loaded(gpa, &schema, source);
+    defer fx.deinit(gpa);
+
+    // The landmark forms: a literal tick is still `map.spell`'s and a
+    // `:dur` section's line is unchanged; what was a relation is the
+    // relation, and a `:until` is the spelling its author chose.
+    try expectLine(&fx, "(section :name close :at 4bar :dur 2bar)");
+    try expectLine(&fx, "(section :name chorus :at 6bar :until 52b)");
+    try expectLine(&fx, "(section :name tail :at 10bar :until (end chorus))");
+    try expectLine(&fx, "(section :name top :at (start chorus) :dur 1q)");
+    try expectLine(&fx, "(cue :id accent :name \"Drum accent\" :at 6bar)");
+    try expectLine(&fx, "(cue :name \"plain\" :at (end close -1b))");
+
+    // The content: an omitted offset stays omitted, and a written one
+    // keeps its own unit.
+    try expectLine(&fx, "(keyframe :at (end close -1b) :value 0)");
+    try expectLine(&fx, "(keyframe :at (start chorus) :value 1)");
+    try expectLine(&fx, "(keyframe :at (at-cue accent 0.25b) :value 0.5)");
+    try expectLine(&fx, "(note :at (at-cue accent) :dur 1q :key 60)");
+    try expectLine(&fx, "(clip :at (end chorus -4b) :phrase fill)");
+
+    // …and the print is a document again — the same value, field for
+    // field — whose own print is the same bytes.
+    try expectRoundTrip(gpa, &schema, source);
+}
+
+test "toSjon: an origin prints as its expression was written, and reads back equal" {
+    // A formula lane's `:expr` is pacer's expression, and the printer
+    // writes it back VERBATIM — origins included. That is why an origin
+    // needs no printer branch, and why the bytes a lowering replaces at
+    // export are the author's own.
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+
+    const source: [:0]const u8 =
+        \\(timeline :length 16bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(section :name close :at 16b :dur 8b)
+        \\(cue :id call :name "First call" :at 8b)
+        \\(lane :name call-time :kind formula :target callAge
+        \\  :expr (since (at-cue call)))
+        \\(lane :name push :kind formula :target pushAmt
+        \\  :expr (progress (start close) (end close) :outside clamp))
+        \\(lane :name sea-time :kind formula :target seaBeat
+        \\  :expr (+ 17 (since (start close))))
+    ;
+    var fx = try loaded(gpa, &schema, source);
+    defer fx.deinit(gpa);
+
+    try expectLine(
+        &fx,
+        "(lane :name call-time :kind formula :target callAge :expr (since (at-cue call)))",
+    );
+    try expectLine(
+        &fx,
+        "(lane :name push :kind formula :target pushAmt " ++
+            ":expr (progress (start close) (end close) :outside clamp))",
+    );
+    try expectLine(
+        &fx,
+        "(lane :name sea-time :kind formula :target seaBeat " ++
+            ":expr (+ 17 (since (start close))))",
+    );
+    try expectRoundTrip(gpa, &schema, source);
+}
+
+test "toSjon: a section kept empty by bounds_reversed prints the :until its author wrote" {
+    // The tick it resolved to is nothing — the section is empty — so the
+    // authored `:until` is the only thing left to print, and printing it
+    // keeps the document's complaint where the author can see it.
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+    const source: [:0]const u8 =
+        \\(timeline)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(section :name zero :at 0b :dur 0b)
+        \\(section :name lit :at 4b :until 1b)
+        \\(section :name rel :at 4b :until (start zero))
+    ;
+    var res = try fromSjon.fromSource(gpa, &schema, source, null);
+    defer res.deinit();
+    try testing.expectEqual(@as(usize, 2), res.diags.count(.bounds_reversed));
+
+    const text = try print(gpa, &res.doc, &res.map, .{});
+    defer gpa.free(text);
+    try testing.expect(std.mem.indexOf(u8, text, "(section :name lit :at 1bar :until 1b)") != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        text,
+        "(section :name rel :at 1bar :until (start zero))",
+    ) != null);
+
+    // …and the print is the same document, with the same two complaints.
+    const reread = try gpa.dupeZ(u8, text);
+    defer gpa.free(reread);
+    var again = try fromSjon.fromSource(gpa, &schema, reread, null);
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 2), again.diags.count(.bounds_reversed));
+    try testing.expect(res.doc.eql(&again.doc));
+}
+
 test "toSjon: a tempo point keeps the spelling it was authored in" {
     const gpa = testing.allocator;
 
@@ -992,6 +1289,98 @@ test "toSjon: a tempo point keeps the spelling it was authored in" {
 
     try testing.expect(std.mem.indexOf(u8, fx.text, "(tempo-point :at 0bar :qpm 125)") != null);
     try testing.expect(std.mem.indexOf(u8, fx.text, "(tempo-point :at 64bar :us 400000)") != null);
+}
+
+test "toSjon: events print with the other children, and a placement prints where it was written" {
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+    var fx = try loaded(gpa, &schema,
+        \\(timeline)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(section :name chorus :at 24b :dur 8b)
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events
+        \\    (event :at 0b)
+        \\    (event :at 4b))
+        \\  (lane :name return-home :kind curve
+        \\    (keyframe :at 0b :value 0)))
+        \\(lane :name shot :kind curve
+        \\  (keyframe :at 0b :value 0))
+        \\(place :phrase jump :at (start chorus -1b) :repeat 3
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+        \\  (bind :lane return-home :target recall))
+        \\(lane :name rest :kind curve
+        \\  (keyframe :at 0b :value 0))
+    );
+    defer fx.deinit(gpa);
+
+    // An event is a point: `:at` and nothing else. Plan 03's spelling
+    // puts both on bar lines.
+    try testing.expect(std.mem.indexOf(u8, fx.text, "(event :at 0bar)") != null);
+    try testing.expect(std.mem.indexOf(u8, fx.text, "(event :at 1bar)") != null);
+    // …and the two sort by `:at` like every other child.
+    const first = std.mem.indexOf(u8, fx.text, "(event :at 0bar)").?;
+    const second = std.mem.indexOf(u8, fx.text, "(event :at 1bar)").?;
+    try testing.expect(first < second);
+
+    // The placement, between the two root lanes it was written between:
+    // its `lane_offset` is what says where.
+    const before = std.mem.indexOf(u8, fx.text, "(lane :name shot").?;
+    const place_at = std.mem.indexOf(u8, fx.text, "(place :phrase jump").?;
+    const after = std.mem.indexOf(u8, fx.text, "(lane :name rest").?;
+    try testing.expect(before < place_at and place_at < after);
+    try testing.expectEqualStrings(
+        "(place :phrase jump :at (start chorus -1b) :repeat 3\n" ++
+            "  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])\n" ++
+            "  (bind :lane return-home :target recall)\n" ++
+            ")\n",
+        fx.text[place_at .. place_at + std.mem.indexOfPos(
+            u8,
+            fx.text,
+            place_at,
+            ")\n(lane :name rest",
+        ).? + 2 - place_at],
+    );
+
+    // The print reads back as the same value — lane offsets included —
+    // and prints the same bytes again.
+    const reread = try gpa.dupeZ(u8, fx.text);
+    defer gpa.free(reread);
+    var again = try fromSjon.fromSource(gpa, &schema, reread, null);
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 0), again.diags.items().len);
+    try testing.expect(fx.res.doc.eql(&again.doc));
+    try testing.expectEqual(@as(u32, 1), again.doc.places[0].lane_offset);
+    const twice = try print(gpa, &again.doc, &again.map, .{});
+    defer gpa.free(twice);
+    try testing.expectEqualStrings(fx.text, twice);
+}
+
+test "toSjon: a placement with the default repeat and a declared arity prints without :repeat" {
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+    var fx = try loaded(gpa, &schema,
+        \\(timeline)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(target :name jumpAge :arity 1)
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpAge :output age :idle -1))
+    );
+    defer fx.deinit(gpa);
+
+    try testing.expect(std.mem.indexOf(u8, fx.text, "(place :phrase jump :at 0bar") != null);
+    try testing.expect(std.mem.indexOf(u8, fx.text, ":repeat") == null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        fx.text,
+        "(bind :lane launch :target jumpAge :output age :idle -1)",
+    ) != null);
 }
 
 test "toSjon: a lane's children print sorted by :at" {

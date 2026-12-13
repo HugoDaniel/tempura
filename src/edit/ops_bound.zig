@@ -85,6 +85,7 @@ const Plan = @import("Plan.zig");
 const Select = @import("Select.zig");
 const locate = @import("locate.zig");
 const ops_native = @import("ops_native.zig");
+const revision_file = @import("revision.zig");
 const value = @import("value.zig");
 
 const Ast = sjon.Ast;
@@ -131,6 +132,8 @@ pub fn planWith(
 
     var b: Plan.Builder = .init(gpa);
     errdefer b.deinit();
+    // The plan says which text it was made against (`apply`'s header).
+    b.revision = revision_file.revision(tree.source);
     // Plan 03's ceiling over what the operation NAMES, before anything
     // is planned. `Op.offGrid` is the rule and `ops_native` raises it;
     // this is the second of the two plan entries, so it asks too — an
@@ -220,7 +223,7 @@ fn reachable(d: *const doc.Doc, lane: doc.Lane, binding: doc.Binding) bool {
                     .cc, .bend, .pressure => true,
                     .cc14, .velocity => false,
                 } else false,
-                .query, .formula => false,
+                .query, .formula, .events => false,
             };
         },
         .it => {
@@ -2854,6 +2857,38 @@ test "planWith: every allocation failure is OutOfMemory, cleanly, with nothing l
             .what = .lane,
             .from = "flash",
             .to = "strobe",
+        } } },
+        // …a rename that FOLLOWS its references (a landmark's four
+        // relations, a cue's origin, a phrase lane's bind, a target a
+        // declared lane and a bind both write), a landmark nothing names
+        // removed, and a declaration moved as its value.
+        .{ .source = test_support.tied, .op = .{ .rename = .{
+            .what = .section,
+            .from = "lift",
+            .to = "rise",
+        } } },
+        .{ .source = test_support.tied, .op = .{ .rename = .{
+            .what = .cue,
+            .from = "hit",
+            .to = "smack",
+        } } },
+        .{ .source = test_support.tied, .op = .{ .rename = .{
+            .what = .lane,
+            .from = "lead",
+            .to = "riffLead",
+        } } },
+        .{ .source = test_support.binds, .op = .{ .rename = .{
+            .what = .target,
+            .from = "knock",
+            .to = "thud",
+        } } },
+        .{ .source = test_support.tied, .op = .{ .remove = .{
+            .sel = .{ .kinds = .{ .section = true }, .range = .{ 0, 1 } },
+        } } },
+        .{ .source = test_support.tied, .op = .{ .reorder = .{
+            .what = .section,
+            .name = "tag",
+            .after = "verse",
         } } },
         .{ .source = test_support.native, .op = .{ .insert = .{ .what = .{ .phrase = .{
             .name = "roll",

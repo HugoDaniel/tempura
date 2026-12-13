@@ -1,0 +1,3 @@
+; The warning is in the score; at tick 0 the idle still wins.
+(export-score)
+(at :tick 0)

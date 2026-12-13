@@ -1,0 +1,17 @@
+; A `(place …)` is a selectable target — `"kinds": ["place"]` — on the
+; Tide design input, a SYMLINK to `docs/plans/tide/proposed.sjon`.
+;
+; 1. Its `:repeat`, resized from three to two: the placement's `:at`,
+;    `(start chorus -1b)`, and its binds stand.
+(plan resize :args (a :sel (s :kinds [place]) :repeat 2))
+
+; 2. Its `:at`, moved by the offset as any relation-positioned form's is:
+;    a beat later, the written `-1b` stays written and becomes `0b`.
+(plan retime :args (a :sel (s :kinds [place]) :delta 46126080))
+
+; 3. It has no `:dur` to give: its length is its phrase's `:length` times
+;    `:repeat`, so a `resize` by duration is `edit_range_empty`, saying so.
+(plan resize :args (a :sel (s :kinds [place]) :dur 92252160))
+
+; 4. And nothing references a placement: `remove` takes the root out.
+(plan remove :args (a :sel (s :kinds [place])))

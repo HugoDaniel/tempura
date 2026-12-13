@@ -6,7 +6,10 @@
 //! `i64` ticks on the grid of plan 03; the authored spellings that a
 //! tick cannot recover are kept beside them (`length_lit`, a tempo
 //! point's `:us` / `:qpm`, a keyframe's `:ease` source text) so a print
-//! is faithful rather than merely equivalent.
+//! is faithful rather than merely equivalent. A position written as a
+//! RELATION — `(start close)`, `(end close -1b)`, `(at-cue accent
+//! 0.25b)` — is kept the same way: the tick is here, resolved once by
+//! `time/Relations.zig`, and the relation rides beside it.
 //!
 //! Memory: one arena owns every slice and every string, so a `Doc` is
 //! self-contained and `deinit()` frees the lot (pacer's convention, plan
@@ -31,7 +34,9 @@
 const std = @import("std");
 
 const Diag = @import("../Diag.zig");
+const Grid = @import("../time/Grid.zig");
 const Pos = @import("../time/Pos.zig");
+const Relations = @import("../time/Relations.zig");
 const TimeMap = @import("../time/TimeMap.zig");
 const Sequence = @import("../smf/Sequence.zig");
 const Module = @import("../itf/Module.zig");
@@ -131,23 +136,86 @@ pub fn tempoInManifest(p: TempoPoint) bool {
 /// One meter point, as authored.
 pub const MeterPoint = TimeMap.MeterPoint;
 
-/// A named window, exported as a pacer `(scene …)` of the same name.
+/// A relation as authored — `(start close)`, `(end close -1b)`,
+/// `(at-cue accent 0.25b)` — kept beside every tick it placed. Its
+/// `target` is document text, owned by the document's arena.
+pub const Relation = Relations.Relation;
+
+/// Which edge of a landmark a relation lands on.
+pub const Edge = Relations.Edge;
+
+/// One origin a formula lane's `:expr` names, as written and where it
+/// landed. Two forms are origins: `(since (start chorus))` is signed
+/// musical beats since the landmark (negative before it), and
+/// `(progress (start close) (end close) :outside clamp)` is 0 at the
+/// first and 1 at the second, clamped (`clamp`) or not (`extend`).
+///
+/// `span` is the whole `(since …)` / `(progress …)` form in the DOCUMENT
+/// text — the coordinates every diagnostic uses. The lowering at export
+/// finds the form's bytes in `Lane.expr_src` by walking that expression's
+/// own text, because the two copies live in different coordinate systems.
+pub const Origin = struct {
+    pub const Kind = enum { since, progress };
+    pub const Outside = enum { clamp, extend };
+    kind: Kind,
+    /// The whole `(since …)` / `(progress …)` form.
+    span: Diag.Span,
+    from: Relation,
+    /// `progress` only: where the window ends.
+    until: ?Relation = null,
+    /// `progress` only.
+    outside: Outside = .clamp,
+    /// Where the relations landed.
+    from_tick: i64,
+    until_tick: i64 = 0,
+};
+
+/// A named window, exported as a pacer `(scene …)` of the same name — and
+/// a LANDMARK: `(start name)` is where it opens, `(end name)` where it
+/// shuts, however it was closed.
 pub const Section = struct {
     name: []const u8,
     at: i64,
+    /// The resolved length in ticks. Zero for a window that closed
+    /// before it opened (`bounds_reversed`), which is kept, empty, so its
+    /// name stays a landmark its author wrote.
     dur: i64,
+    /// The relation `:at` was written as, when the section opens on a
+    /// landmark. Null for a literal `:at`.
+    at_rel: ?Relation = null,
+    /// `:until`, when the section is closed by a position rather than by
+    /// a `:dur`. Null for every `:dur` section.
+    until: ?SectionEnd = null,
+    /// The `(section …)` form — the landmark's declaration.
     span: Diag.Span,
 };
 
-/// A named point in time — never a window.
+/// How a section's `:until` was written: a literal position, or a
+/// relation to another landmark.
+pub const SectionEnd = union(enum) {
+    literal: Pos.Literal,
+    relation: Relation,
+};
+
+/// A named point in time — never a window, and a LANDMARK when it carries
+/// an `:id`: `(at-cue accent)` lands on it.
 pub const Cue = struct {
     name: []const u8,
     at: i64,
+    /// `:id`, the name a relation lands on. Null for a cue nothing can
+    /// name; `name` is the label a host shows and may repeat.
+    id: ?[]const u8 = null,
+    /// The relation `:at` was written as. Null for a literal `:at`.
+    at_rel: ?Relation = null,
+    /// The `(cue …)` form — the landmark's declaration.
     span: Diag.Span,
 };
 
 /// What a lane carries, and the discriminant that gates its keys.
-pub const LaneKind = enum { notes, curve, query, formula };
+///
+/// The ordinals ride the wire (`'TLAN'`), so a tag is appended and never
+/// inserted: `events` is Tide slice 3's, after `formula`.
+pub const LaneKind = enum { notes, curve, query, formula, events };
 
 /// Which surface of a bound SMF channel a curve lane reads.
 pub const SmfCurve = union(enum) {
@@ -287,6 +355,9 @@ pub const Binding = struct {
 /// A note event.
 pub const Note = struct {
     at: i64,
+    /// The relation `:at` was written as, when the note is placed on a
+    /// landmark. Null for a literal `:at`.
+    at_rel: ?Relation = null,
     dur: i64,
     key: u7,
     vel: u7,
@@ -300,6 +371,8 @@ pub const Note = struct {
 /// segment ENDING here (pacer's semantics, plan 02).
 pub const Keyframe = struct {
     at: i64,
+    /// The relation `:at` was written as (`Doc.Note.at_rel`).
+    at_rel: ?Relation = null,
     value: [4]f32,
     ncomp: u3,
     /// The `:ease` value's source text, VERBATIM — `in-cubic`, or a
@@ -313,6 +386,8 @@ pub const Keyframe = struct {
 /// A phrase placed on a lane.
 pub const Clip = struct {
     at: i64,
+    /// The relation `:at` was written as (`Doc.Note.at_rel`).
+    at_rel: ?Relation = null,
     phrase: []const u8,
     repeat: u32,
     offset: i64,
@@ -343,6 +418,67 @@ pub const Clip = struct {
     }
 };
 
+/// A point event: a position with no pitch, velocity or duration. Only an
+/// `events` lane holds one, and only a `(place …)` gives it a target.
+pub const Event = struct {
+    at: i64,
+    /// The relation `:at` was written as, when the event is placed on a
+    /// landmark. Null for a literal `:at`.
+    at_rel: ?Relation = null,
+    span: Diag.Span,
+};
+
+/// What a bound events lane writes, exactly as pacer's `trigger-output`
+/// names it: the four-lane packet, or the scalar age projection.
+pub const EventOutput = enum { packet, age };
+
+/// What a bound events lane's target holds before its first event.
+///
+/// `ncomp` counts the components in use, one to four — the same count a
+/// `Keyframe` carries (a `u2` cannot spell four, which is the width the
+/// Tide fixture's `[0 -1 0 -1]` idle needs).
+pub const Idle = struct {
+    value: [4]f32,
+    ncomp: u3,
+};
+
+/// One phrase lane a `(place …)` convenes, and the target it writes.
+///
+/// The two span pairs are additive: `span` is the whole `(bind …)` form,
+/// while `output_span` and `idle_span` are where those two VALUES sit, so
+/// a diagnostic about an output or an idle points at the value. An
+/// absent value gets the empty span.
+pub const Bind = struct {
+    lane: []const u8,
+    target: []const u8,
+    output: ?EventOutput = null,
+    idle: ?Idle = null,
+    span: Diag.Span,
+    output_span: Diag.Span = .{ .start = 0, .end = 0 },
+    idle_span: Diag.Span = .{ .start = 0, .end = 0 },
+};
+
+/// One `(place …)` root: a phrase convened as a unit on the targets its
+/// binds name.
+pub const Place = struct {
+    phrase: []const u8,
+    at: i64,
+    at_rel: ?Relation = null,
+    repeat: u32,
+    binds: []Bind,
+    /// How many `(lane …)` roots precede this placement in the document:
+    /// the exporter interleaves writers in document order.
+    lane_offset: u32,
+    span: Diag.Span,
+
+    /// How many times the placement plays its phrase: `repeat-count` is
+    /// "at least once" (1..), and a `:repeat 0` the manifest refused still
+    /// lowers as 0, so the floor is here, once (`Clip.plays`' rule).
+    pub fn plays(self: Place) i64 {
+        return @max(1, self.repeat);
+    }
+};
+
 /// One stream of content driving one pacer target.
 pub const Lane = struct {
     name: []const u8,
@@ -362,11 +498,28 @@ pub const Lane = struct {
     notes: []Note,
     keyframes: []Keyframe,
     clips: []Clip,
+    /// Point events, an `events` lane's content. Empty for every other
+    /// kind (the loader refuses a mixed lane).
+    events: []Event = &.{},
     /// The `:query` value's source text, verbatim — a SJON
     /// `PatternQuery`, kept whole for the layer that compiles it.
     query_src: ?[]const u8,
     /// The `:expr` value's source text, verbatim — a pacer expression.
     expr_src: ?[]const u8,
+    /// Where `expr_src` sits in the document text. An origin's `span` less
+    /// this span's start is where its form sits inside the expression, so
+    /// the exporter lowers by offset and parses nothing twice
+    /// (`export/origins.zig`). Empty for a value built without source text.
+    expr_span: Diag.Span = .{ .start = 0, .end = 0 },
+    /// Every origin the expression names, in the order the forms appear
+    /// in it; empty for a lane without one. Each kept origin was landed at
+    /// load, so `from_tick` and `until_tick` are resolved ticks.
+    origins: []Origin = &.{},
+    /// The expression names an origin the load could not keep — one that
+    /// does not read, whose landmark is dangling, or whose window does not
+    /// open. The load said why. The text still carries the form, so an
+    /// export must not emit the lane as though pacer could read it.
+    origins_dropped: bool = false,
     span: Diag.Span,
 };
 
@@ -476,6 +629,8 @@ pub const Doc = struct {
     cues: []Cue = &.{},
     lanes: []Lane = &.{},
     phrases: []Phrase = &.{},
+    /// Every `(place …)` root, in document order.
+    places: []Place = &.{},
     passthrough: []Passthrough = &.{},
     midi: []SmfTier = &.{},
     it: []ItTier = &.{},
@@ -557,13 +712,39 @@ pub const Doc = struct {
         for (self.sections) |s| {
             spanOk(s.span);
             std.debug.assert(s.dur >= 0);
+            if (s.at_rel) |r| relationOk(r);
+            if (s.until) |u| switch (u) {
+                .literal => |lit| std.debug.assert(std.math.isFinite(lit.value)),
+                .relation => |r| relationOk(r),
+            };
         }
-        for (self.cues) |c| spanOk(c.span);
+        for (self.cues) |c| {
+            spanOk(c.span);
+            if (c.at_rel) |r| relationOk(r);
+        }
         for (self.passthrough) |p| spanOk(p.span);
         for (self.lanes) |*l| laneInvariants(l, false);
         for (self.phrases) |p| {
             spanOk(p.span);
             for (p.lanes) |*l| laneInvariants(l, true);
+        }
+        for (self.places) |p| {
+            spanOk(p.span);
+            if (p.at_rel) |r| relationOk(r);
+            // The walk that built the value counted the lane roots it had
+            // met, so an offset past the last lane is a defect of a
+            // hand-built value, never of a load.
+            std.debug.assert(p.lane_offset <= self.lanes.len);
+            for (p.binds) |b| {
+                spanOk(b.span);
+                spanOk(b.output_span);
+                spanOk(b.idle_span);
+                if (b.idle) |idle| {
+                    std.debug.assert(idle.ncomp >= 1);
+                    std.debug.assert(idle.ncomp <= 4);
+                    for (idle.value) |c| std.debug.assert(std.math.isFinite(c));
+                }
+            }
         }
     }
 
@@ -619,6 +800,7 @@ pub const Doc = struct {
         if (!allEql(Cue, a.cues, b.cues, cueEql)) return false;
         if (!allEql(Lane, a.lanes, b.lanes, laneEql)) return false;
         if (!allEql(Phrase, a.phrases, b.phrases, phraseEql)) return false;
+        if (!allEql(Place, a.places, b.places, placeEql)) return false;
         if (!allEql(Passthrough, a.passthrough, b.passthrough, passthroughFormEql)) return false;
         return a.midi.len == b.midi.len and a.it.len == b.it.len;
     }
@@ -732,6 +914,14 @@ fn spanOk(span: Diag.Span) void {
     std.debug.assert(span.start <= span.end);
 }
 
+/// What every relation a `Doc` keeps satisfies: the resolver's own
+/// clauses, and an offset that is a finite number — a landing the grid
+/// refuses, an infinity included, is a diagnostic at load and never kept.
+fn relationOk(r: Relation) void {
+    r.invariants();
+    if (r.offset) |off| std.debug.assert(std.math.isFinite(off.value));
+}
+
 /// One lane's clauses. `in_phrase` marks a phrase's lane, which carries
 /// content only (plan 02): `fromSjon` never binds one, and the edit
 /// engine cannot reach one.
@@ -752,9 +942,11 @@ fn laneInvariants(l: *const Lane, in_phrase: bool) void {
     for (l.notes) |n| {
         spanOk(n.span);
         std.debug.assert(n.dur >= 0);
+        if (n.at_rel) |r| relationOk(r);
     }
     for (l.keyframes) |k| {
         spanOk(k.span);
+        if (k.at_rel) |r| relationOk(r);
         // `ncomp` counts the components in use: one to four.
         std.debug.assert(k.ncomp >= 1);
         std.debug.assert(k.ncomp <= 4);
@@ -763,7 +955,38 @@ fn laneInvariants(l: *const Lane, in_phrase: bool) void {
         for (k.value) |c| std.debug.assert(std.math.isFinite(c));
     }
     if (l.range) |r| for (r) |end| std.debug.assert(std.math.isFinite(end));
-    for (l.clips) |c| spanOk(c.span);
+    for (l.clips) |c| {
+        spanOk(c.span);
+        if (c.at_rel) |r| relationOk(r);
+    }
+    for (l.events) |e| {
+        spanOk(e.span);
+        if (e.at_rel) |r| relationOk(r);
+    }
+    for (l.origins) |o| {
+        spanOk(o.span);
+        relationOk(o.from);
+        // A kept origin is a form INSIDE the expression, and the exporter
+        // finds its bytes by subtracting the expression's start.
+        if (l.expr_span.end > l.expr_span.start) {
+            std.debug.assert(o.span.start >= l.expr_span.start);
+            std.debug.assert(o.span.end <= l.expr_span.end);
+        }
+        std.debug.assert(o.from_tick >= 0);
+        std.debug.assert(o.from_tick <= Grid.MAX_TICK);
+        switch (o.kind) {
+            .since => std.debug.assert(o.until == null),
+            .progress => {
+                const until = o.until orelse unreachable;
+                relationOk(until);
+                // A window opens before it closes: the loader refuses a
+                // reversed or zero-length one and never keeps it, and the
+                // exporter refuses the quantized twin of that rule.
+                std.debug.assert(o.until_tick > o.from_tick);
+                std.debug.assert(o.until_tick <= Grid.MAX_TICK);
+            },
+        }
+    }
 }
 
 /// Two slices of one length whose elements are pairwise `eqlFn`.
@@ -801,17 +1024,68 @@ fn meterPointEql(x: MeterPoint, y: MeterPoint) bool {
 }
 
 fn sectionEql(x: Section, y: Section) bool {
-    return std.mem.eql(u8, x.name, y.name) and x.at == y.at and x.dur == y.dur;
+    if (!std.mem.eql(u8, x.name, y.name)) return false;
+    if (x.at != y.at or x.dur != y.dur) return false;
+    if (!relationEql(x.at_rel, y.at_rel)) return false;
+    return sectionEndEql(x.until, y.until);
+}
+
+/// Two optional relations: absent alike, or the same relation
+/// (`Relation.eql` — spans aside).
+fn relationEql(x: ?Relation, y: ?Relation) bool {
+    if (x == null or y == null) return x == null and y == null;
+    return x.?.eql(y.?);
+}
+
+/// A `:until` is compared as WRITTEN — value and unit — because the
+/// printer does not normalise it: two spellings of one tick come back from
+/// a round trip as themselves.
+fn sectionEndEql(x: ?SectionEnd, y: ?SectionEnd) bool {
+    if (x == null or y == null) return x == null and y == null;
+    if (std.meta.activeTag(x.?) != std.meta.activeTag(y.?)) return false;
+    return switch (x.?) {
+        .literal => |lit| lit.value == y.?.literal.value and lit.unit == y.?.literal.unit,
+        .relation => |r| r.eql(y.?.relation),
+    };
 }
 
 fn cueEql(x: Cue, y: Cue) bool {
-    return std.mem.eql(u8, x.name, y.name) and x.at == y.at;
+    if (!std.mem.eql(u8, x.name, y.name)) return false;
+    if (x.at != y.at) return false;
+    if (!optStrEql(x.id, y.id)) return false;
+    return relationEql(x.at_rel, y.at_rel);
 }
 
 fn phraseEql(x: Phrase, y: Phrase) bool {
     if (!std.mem.eql(u8, x.name, y.name)) return false;
     if (x.length != y.length) return false;
     return allEql(Lane, x.lanes, y.lanes, laneEql);
+}
+
+/// Two placements: the phrase, the landing, the authored relation, the
+/// repeat, the lane offset and every bind — spans aside, as `eql`'s rule
+/// has it. The spans INSIDE a bind are not compared either; they name the
+/// text it was read from.
+fn placeEql(x: Place, y: Place) bool {
+    if (!std.mem.eql(u8, x.phrase, y.phrase)) return false;
+    if (x.at != y.at or x.repeat != y.repeat) return false;
+    if (x.lane_offset != y.lane_offset) return false;
+    if (!relationEql(x.at_rel, y.at_rel)) return false;
+    return allEql(Bind, x.binds, y.binds, bindEql);
+}
+
+fn bindEql(x: Bind, y: Bind) bool {
+    if (!std.mem.eql(u8, x.lane, y.lane)) return false;
+    if (!std.mem.eql(u8, x.target, y.target)) return false;
+    if ((x.output == null) != (y.output == null)) return false;
+    if (x.output) |o| if (o != y.output.?) return false;
+    if ((x.idle == null) != (y.idle == null)) return false;
+    if (x.idle) |idle| {
+        const other = y.idle.?;
+        if (idle.ncomp != other.ncomp) return false;
+        if (!std.mem.eql(f32, &idle.value, &other.value)) return false;
+    }
+    return true;
 }
 
 /// A pass-through form: its head, its text STRUCTURALLY, and the
@@ -838,8 +1112,21 @@ fn laneEql(x: Lane, y: Lane) bool {
     if (!allEql(Note, x.notes, y.notes, noteEql)) return false;
     if (!allEql(Keyframe, x.keyframes, y.keyframes, keyframeEql)) return false;
     if (!allEql(Clip, x.clips, y.clips, clipEql)) return false;
+    if (!allEql(Event, x.events, y.events, eventEql)) return false;
     if (!optStrEql(x.query_src, y.query_src)) return false;
+    if (!allEql(Origin, x.origins, y.origins, originEql)) return false;
     return optStrEql(x.expr_src, y.expr_src);
+}
+
+/// Two origins: the same kind, relations, window and landing. Spans are
+/// not compared — the `Relation.eql` rule, extended to the form around
+/// them.
+fn originEql(x: Origin, y: Origin) bool {
+    if (x.kind != y.kind) return false;
+    if (!x.from.eql(y.from)) return false;
+    if (!relationEql(x.until, y.until)) return false;
+    if (x.outside != y.outside) return false;
+    return x.from_tick == y.from_tick and x.until_tick == y.until_tick;
 }
 
 fn bindingEql(a: ?Binding, b: ?Binding) bool {
@@ -869,19 +1156,27 @@ fn bindingEql(a: ?Binding, b: ?Binding) bool {
 fn noteEql(x: Note, y: Note) bool {
     if (x.at != y.at or x.dur != y.dur) return false;
     if (x.key != y.key or x.vel != y.vel or x.ch != y.ch) return false;
+    if (!relationEql(x.at_rel, y.at_rel)) return false;
     return optEql(u7, x.off_vel, y.off_vel);
 }
 
 fn keyframeEql(x: Keyframe, y: Keyframe) bool {
     if (x.at != y.at or x.ncomp != y.ncomp) return false;
     if (!std.mem.eql(f32, &x.value, &y.value)) return false;
+    if (!relationEql(x.at_rel, y.at_rel)) return false;
     return std.mem.eql(u8, x.ease_src, y.ease_src);
+}
+
+fn eventEql(x: Event, y: Event) bool {
+    if (x.at != y.at) return false;
+    return relationEql(x.at_rel, y.at_rel);
 }
 
 fn clipEql(x: Clip, y: Clip) bool {
     if (x.at != y.at or x.offset != y.offset) return false;
     if (!std.mem.eql(u8, x.phrase, y.phrase)) return false;
     if (x.repeat != y.repeat or x.transpose != y.transpose) return false;
+    if (!relationEql(x.at_rel, y.at_rel)) return false;
     return optEql(i64, x.length, y.length);
 }
 
@@ -1041,6 +1336,300 @@ test "Doc.eql: ignores spans and notices every other field" {
     try testing.expect(!a.eql(&b));
 }
 
+test "Doc.eql: a relation, a cue's :id and a section's :until are content, spans aside" {
+    // A relation is kept beside the tick it placed, the way `:us` is kept
+    // beside a tempo: the printer writes what the author wrote, so two
+    // documents that landed on the same tick through DIFFERENT relations
+    // are two documents. The spans inside a relation index the text it was
+    // read from and are not compared.
+    const gpa = testing.allocator;
+    var a: Doc = .empty(gpa);
+    defer a.deinit();
+    var b: Doc = .empty(gpa);
+    defer b.deinit();
+
+    var sa = [_]Section{.{ .name = "chorus", .at = 96, .dur = 64, .span = byteSpan(0, 9) }};
+    var sb = [_]Section{.{ .name = "chorus", .at = 96, .dur = 64, .span = byteSpan(99, 140) }};
+    a.sections = &sa;
+    b.sections = &sb;
+    try testing.expect(a.eql(&b));
+    a.invariants();
+    b.invariants();
+
+    // A section that opens on a landmark: the same relation at another
+    // span is the same section; another edge, landmark or offset is not.
+    sa[0].at_rel = relation(.start, "verse", null);
+    try testing.expect(!a.eql(&b));
+    sb[0].at_rel = relation(.start, "verse", null);
+    try testing.expect(a.eql(&b));
+    sb[0].at_rel = relation(.end, "verse", null);
+    try testing.expect(!a.eql(&b));
+    sb[0].at_rel = relation(.start, "bridge", null);
+    try testing.expect(!a.eql(&b));
+    sb[0].at_rel = relation(.start, "verse", .{ 0, .b });
+    try testing.expect(!a.eql(&b));
+    sb[0].at_rel = relation(.start, "verse", null);
+    a.invariants();
+    b.invariants();
+
+    // `:until`, in both its spellings — and a `:dur` section beside them.
+    sa[0].until = .{ .literal = .{ .value = 52, .unit = .b } };
+    try testing.expect(!a.eql(&b));
+    sb[0].until = .{ .literal = .{ .value = 13, .unit = .bar } };
+    try testing.expect(!a.eql(&b));
+    sb[0].until = .{ .literal = .{ .value = 52, .unit = .b } };
+    try testing.expect(a.eql(&b));
+    sb[0].until = .{ .relation = relation(.start, "close", null) };
+    try testing.expect(!a.eql(&b));
+    sa[0].until = .{ .relation = relation(.start, "close", null) };
+    try testing.expect(a.eql(&b));
+    a.invariants();
+
+    // A cue's `:id` is what an `(at-cue …)` names, and its own `:at` may
+    // be a relation.
+    var ca = [_]Cue{.{ .name = "Drum accent", .at = 96, .span = byteSpan(0, 9) }};
+    var cb = [_]Cue{.{ .name = "Drum accent", .at = 96, .span = byteSpan(0, 9) }};
+    a.cues = &ca;
+    b.cues = &cb;
+    try testing.expect(a.eql(&b));
+    ca[0].id = "accent";
+    try testing.expect(!a.eql(&b));
+    cb[0].id = "accent";
+    try testing.expect(a.eql(&b));
+    cb[0].id = "other";
+    try testing.expect(!a.eql(&b));
+    cb[0].id = "accent";
+    cb[0].at_rel = relation(.end, "chorus", .{ -1, .b });
+    try testing.expect(!a.eql(&b));
+    ca[0].at_rel = relation(.end, "chorus", .{ -1, .b });
+    try testing.expect(a.eql(&b));
+    a.invariants();
+    b.invariants();
+
+    // The content sidecar: a keyframe, a note and a clip each keep the
+    // relation that placed them, and it is compared.
+    a.cues = &.{};
+    b.cues = &.{};
+    var la = [_]Lane{bareCurve("glow")};
+    var lb = [_]Lane{bareCurve("glow")};
+    var ka = [_]Keyframe{keyframe()};
+    var kb = [_]Keyframe{keyframe()};
+    la[0].keyframes = &ka;
+    lb[0].keyframes = &kb;
+    a.lanes = &la;
+    b.lanes = &lb;
+    try testing.expect(a.eql(&b));
+    ka[0].at_rel = relation(.end, "chorus", .{ -1, .b });
+    try testing.expect(!a.eql(&b));
+    kb[0].at_rel = relation(.end, "chorus", .{ -1, .b });
+    try testing.expect(a.eql(&b));
+    kb[0].at_rel = relation(.end, "chorus", .{ -1, .q });
+    try testing.expect(!a.eql(&b));
+    a.invariants();
+    b.invariants();
+}
+
+test "Doc.eql: an origin is content — its form's spans are not" {
+    // A formula lane keeps every origin its `:expr` named: the same kind,
+    // relations, outside rule and landing is the same document, however
+    // the form was laid out. A changed offset is a changed document —
+    // `Doc.eql` sees it, which is what a round trip has to preserve.
+    const gpa = testing.allocator;
+    var a: Doc = .empty(gpa);
+    defer a.deinit();
+    var b: Doc = .empty(gpa);
+    defer b.deinit();
+
+    var oa = [_]Origin{.{
+        .kind = .progress,
+        .span = byteSpan(10, 60),
+        .from = relation(.start, "close", null),
+        .until = relation(.end, "close", null),
+        .outside = .clamp,
+        .from_tick = 96,
+        .until_tick = 192,
+    }};
+    var ob = [_]Origin{.{
+        .kind = .progress,
+        .span = byteSpan(410, 460),
+        .from = relation(.start, "close", null),
+        .until = relation(.end, "close", null),
+        .outside = .clamp,
+        .from_tick = 96,
+        .until_tick = 192,
+    }};
+    var la = [_]Lane{bareCurve("glow")};
+    var lb = [_]Lane{bareCurve("glow")};
+    la[0].origins = &oa;
+    lb[0].origins = &ob;
+    a.lanes = &la;
+    b.lanes = &lb;
+    try testing.expect(a.eql(&b));
+    a.invariants();
+    b.invariants();
+
+    // The authored form: an offset's value and unit are compared.
+    ob[0].from = relation(.start, "close", .{ -1, .b });
+    try testing.expect(!a.eql(&b));
+    oa[0].from = relation(.start, "close", .{ -1, .b });
+    try testing.expect(a.eql(&b));
+    // The other end, the outside rule, the kind and the landings are.
+    ob[0].until = relation(.start, "close", null);
+    try testing.expect(!a.eql(&b));
+    ob[0].until = relation(.end, "close", null);
+    try testing.expect(a.eql(&b));
+    ob[0].outside = .extend;
+    try testing.expect(!a.eql(&b));
+    ob[0].outside = .clamp;
+    try testing.expect(a.eql(&b));
+    ob[0].kind = .since;
+    try testing.expect(!a.eql(&b));
+    ob[0].kind = .progress;
+    try testing.expect(a.eql(&b));
+    ob[0].until_tick = 95;
+    try testing.expect(!a.eql(&b));
+    ob[0].until_tick = 192;
+    ob[0].from_tick = 95;
+    try testing.expect(!a.eql(&b));
+    ob[0].from_tick = 96;
+    try testing.expect(a.eql(&b));
+
+    // A `since` has no window; its one landing is compared the same way.
+    oa[0] = .{ .kind = .since, .span = byteSpan(10, 40), .from = relation(
+        .start,
+        "close",
+        null,
+    ), .from_tick = 96 };
+    ob[0] = .{ .kind = .since, .span = byteSpan(410, 440), .from = relation(
+        .start,
+        "close",
+        null,
+    ), .from_tick = 96 };
+    try testing.expect(a.eql(&b));
+    a.invariants();
+    b.invariants();
+    ob[0].from_tick = 97;
+    try testing.expect(!a.eql(&b));
+}
+
+test "Doc.eql: events and placements are content — their spans are not" {
+    // Tide slice 3: an events lane's points and a placement's binds are
+    // authored content, so two documents that differ in one of them are
+    // two documents. The spans index the text each was read from, so the
+    // same value at another offset is the same document.
+    const gpa = testing.allocator;
+    var a: Doc = .empty(gpa);
+    defer a.deinit();
+    var b: Doc = .empty(gpa);
+    defer b.deinit();
+
+    var ea = [_]Event{.{ .at = 0, .span = byteSpan(0, 9) }};
+    var eb = [_]Event{.{ .at = 0, .span = byteSpan(90, 120) }};
+    var la = [_]Lane{bareCurve("launch")};
+    var lb = [_]Lane{bareCurve("launch")};
+    la[0].kind = .events;
+    lb[0].kind = .events;
+    la[0].events = &ea;
+    lb[0].events = &eb;
+    a.lanes = &la;
+    b.lanes = &lb;
+    try testing.expect(a.eql(&b));
+    a.invariants();
+    b.invariants();
+
+    eb[0].at = 4;
+    try testing.expect(!a.eql(&b));
+    eb[0].at = 0;
+    try testing.expect(a.eql(&b));
+    eb[0].at_rel = relation(.start, "chorus", null);
+    try testing.expect(!a.eql(&b));
+    ea[0].at_rel = relation(.start, "chorus", null);
+    try testing.expect(a.eql(&b));
+
+    // A placement: the phrase, the landing, the relation, the repeat, the
+    // lane offset and every bind are compared.
+    var ba = [_]Bind{.{
+        .lane = "launch",
+        .target = "jumpPacket",
+        .output = .packet,
+        .idle = .{ .value = .{ 0, -1, 0, -1 }, .ncomp = 4 },
+        .span = byteSpan(0, 9),
+    }};
+    var bb = [_]Bind{.{
+        .lane = "launch",
+        .target = "jumpPacket",
+        .output = .packet,
+        .idle = .{ .value = .{ 0, -1, 0, -1 }, .ncomp = 4 },
+        .span = byteSpan(90, 120),
+    }};
+    var pa = [_]Place{.{
+        .phrase = "jump",
+        .at = 96,
+        .repeat = 3,
+        .binds = &ba,
+        .lane_offset = 1,
+        .span = byteSpan(0, 9),
+    }};
+    var pb = [_]Place{.{
+        .phrase = "jump",
+        .at = 96,
+        .repeat = 3,
+        .binds = &bb,
+        .lane_offset = 1,
+        .span = byteSpan(90, 120),
+    }};
+    a.places = &pa;
+    b.places = &pb;
+    try testing.expect(a.eql(&b));
+    a.invariants();
+    b.invariants();
+
+    pb[0].phrase = "fall";
+    try testing.expect(!a.eql(&b));
+    pb[0].phrase = "jump";
+    pb[0].repeat = 2;
+    try testing.expect(!a.eql(&b));
+    pb[0].repeat = 3;
+    pb[0].lane_offset = 0;
+    try testing.expect(!a.eql(&b));
+    pb[0].lane_offset = 1;
+    pb[0].at = 99;
+    try testing.expect(!a.eql(&b));
+    pb[0].at = 96;
+    try testing.expect(a.eql(&b));
+
+    bb[0].lane = "return-home";
+    try testing.expect(!a.eql(&b));
+    bb[0].lane = "launch";
+    bb[0].target = "recall";
+    try testing.expect(!a.eql(&b));
+    bb[0].target = "jumpPacket";
+    bb[0].output = .age;
+    try testing.expect(!a.eql(&b));
+    ba[0].output = .age;
+    try testing.expect(a.eql(&b));
+    bb[0].idle = .{ .value = .{ 0, -1, 0, -1 }, .ncomp = 3 };
+    try testing.expect(!a.eql(&b));
+    bb[0].idle = null;
+    try testing.expect(!a.eql(&b));
+}
+
+test "Doc.Place.plays: repeat-count is at least once, as a clip's" {
+    var place: Place = .{
+        .phrase = "jump",
+        .at = 0,
+        .repeat = 3,
+        .binds = &.{},
+        .lane_offset = 0,
+        .span = .{ .start = 0, .end = 0 },
+    };
+    try testing.expectEqual(@as(i64, 3), place.plays());
+    // A `:repeat 0` the manifest refused still lowers as 0; the floor is
+    // one place, in `plays`.
+    place.repeat = 0;
+    try testing.expectEqual(@as(i64, 1), place.plays());
+}
+
 test "Doc.eql: frame_rate compares, wrote_frames does not" {
     // Plan 03's `f` unit, the two halves of its per-document fact: the
     // RATE is authored content — two documents of different rates are
@@ -1071,6 +1660,37 @@ test "Doc.eql: frame_rate compares, wrote_frames does not" {
     // The rate itself is: NTSC is not 25, and `[num den]` is not `[25 1]`.
     b.frame_rate = .{ .num = 30000, .den = 1001 };
     try testing.expect(!a.eql(&b));
+}
+
+/// A span for the tests below, at two byte offsets.
+fn byteSpan(start: u32, end: u32) Diag.Span {
+    return .{ .start = start, .end = end };
+}
+
+const Off = struct { f64, Pos.Unit };
+
+/// A relation for the tests below, its spans running forward: the form at
+/// `[20..60)`, the landmark at `[27..32)`, an offset at `[34..44)`.
+fn relation(edge: Edge, target: []const u8, offset: ?Off) Relation {
+    return .{
+        .edge = edge,
+        .target = target,
+        .offset = if (offset) |o| .{ .value = o[0], .unit = o[1] } else null,
+        .span = byteSpan(20, 60),
+        .target_span = byteSpan(27, 32),
+        .offset_span = if (offset == null) byteSpan(0, 0) else byteSpan(34, 44),
+    };
+}
+
+/// A one-component keyframe at tick 96, for the tests.
+fn keyframe() Keyframe {
+    return .{
+        .at = 96,
+        .value = .{ 1, 0, 0, 0 },
+        .ncomp = 1,
+        .ease_src = "linear",
+        .span = byteSpan(1, 2),
+    };
 }
 
 /// A native curve lane with nothing in it, for the test above.

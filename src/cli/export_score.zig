@@ -16,6 +16,17 @@
 //! remaining channel, before the diagnostics. It is never a zone: the
 //! wasm's `tpr_exportScoreMap` is the host's way to one.
 //!
+//! ## `--origins`, and where it rides
+//!
+//! `--origins` writes the versioned companion — what each contributing
+//! span of a mapped position is, what placement/binding/child/repeat put
+//! a placed write there, and every formula lane origin's resolved
+//! landmark — by `--map`'s own rule: `<score>.origins` when `-o` named a
+//! file, else stderr. Its `writes[].entry` indexes the position map the
+//! same invocation writes, so `--map --origins` is one pair about one
+//! export. It is never a zone: the wasm's `tpr_exportScoreOrigins` is the
+//! host's way to one.
+//!
 //! ## The source name
 //!
 //! The header comment plan 08 prints opens with "exported from X", and X
@@ -170,6 +181,7 @@ fn emit(
     // and the exit code carries the verdict.
     if (!try ctx.emit(res.text)) return Cli.Exit.usage;
     if (ctx.cmd.score.map and !try writeMap(ctx, res.map)) return Cli.Exit.usage;
+    if (ctx.cmd.score.origins and !try writeOrigins(ctx, &res.origins)) return Cli.Exit.usage;
 
     try Diags.render(ctx.err, ctx.cmd.path, space, before, ctx.style);
     // The exporter's own spans index the DOCUMENT, and on the file path
@@ -193,6 +205,22 @@ fn writeMap(ctx: *const Cli.Ctx, map: []const exporter.MapEntry) Cli.Error!bool 
     if (ctx.cmd.out) |score_path| {
         const map_path = try std.fmt.allocPrint(ctx.arena, "{s}.map", .{score_path});
         return ctx.writeFile(map_path, json.written());
+    }
+    try ctx.err.writeAll(json.written());
+    return true;
+}
+
+/// `--origins`: the companion as JSON, by `--map`'s own rule — a sibling
+/// `<score>.origins` when `-o` named one, stderr for a stdout score. Its
+/// entries index the map the same invocation writes. False when a named
+/// sibling could not be written, having said so on stderr.
+fn writeOrigins(ctx: *const Cli.Ctx, comp: *const exporter.Origins) Cli.Error!bool {
+    var json: std.Io.Writer.Allocating = .init(ctx.arena);
+    try exporter.originsJson(&json.writer, comp);
+    try json.writer.writeByte('\n');
+    if (ctx.cmd.out) |score_path| {
+        const path = try std.fmt.allocPrint(ctx.arena, "{s}.origins", .{score_path});
+        return ctx.writeFile(path, json.written());
     }
     try ctx.err.writeAll(json.written());
     return true;
@@ -434,6 +462,173 @@ test "export-score: a stale curve lane's score is the core's, easing hints and a
     defer bare.deinit();
     try t.expect(!std.mem.eql(u8, bare.out.written(), c.out.written()));
     try t.expect(std.mem.indexOf(u8, bare.out.written(), ":ease in-cubic") == null);
+}
+
+test "export-score --origins: -o's score gets a sibling .origins, entry-parallel to the .map" {
+    const a = t.allocator;
+    const path = try Cli.repoPath(a, "corpus/place-tide/doc.sjon");
+    defer a.free(path);
+
+    var tmp = t.tmpDir(.{});
+    defer tmp.cleanup();
+    const dest = try std.fmt.allocPrintSentinel(
+        a,
+        ".zig-cache/tmp/{s}/s.score.sjon",
+        .{tmp.sub_path},
+        0,
+    );
+    defer a.free(dest);
+
+    var c = try Cli.invoke(&.{
+        "tempura", "export-score", path, "--map", "--origins", "-o", dest,
+    });
+    defer c.deinit();
+    try t.expectEqual(Cli.Exit.ok, c.code);
+    try t.expectEqualStrings("", c.out.written());
+
+    const map = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        "s.score.sjon.map",
+        a,
+        .limited(1 << 20),
+    );
+    defer a.free(map);
+    const comp = try tmp.dir.readFileAlloc(
+        std.testing.io,
+        "s.score.sjon.origins",
+        a,
+        .limited(1 << 20),
+    );
+    defer a.free(comp);
+    try t.expect(std.mem.startsWith(u8, comp, "{\"version\":1,\"writes\":["));
+    try t.expect(std.mem.endsWith(u8, comp, "]}\n"));
+
+    var map_parsed = try std.json.parseFromSlice(std.json.Value, a, map, .{});
+    defer map_parsed.deinit();
+    var comp_parsed = try std.json.parseFromSlice(std.json.Value, a, comp, .{});
+    defer comp_parsed.deinit();
+    const entries = map_parsed.value.object.get("entries").?.array.items;
+    const writes = comp_parsed.value.object.get("writes").?.array.items;
+    const origins = comp_parsed.value.object.get("origins").?.array.items;
+    try t.expect(writes.len > 0);
+    try t.expectEqual(@as(usize, 3), origins.len);
+    // Every entry addresses the map the same invocation wrote, and its
+    // own span is one the map already names.
+    for (writes) |wr| {
+        const entry = wr.object.get("entry").?.integer;
+        try t.expect(entry >= 0 and @as(usize, @intCast(entry)) < entries.len);
+        const docs = entries[@intCast(entry)].object.get("doc").?.array.items;
+        const first = wr.object.get("contributions").?.array.items[0];
+        const span = first.object.get("span").?.array.items;
+        var found = false;
+        for (docs) |d| {
+            const pair = d.array.items;
+            if (pair[0].integer == span[0].integer and pair[1].integer == span[1].integer) {
+                found = true;
+            }
+        }
+        try t.expect(found);
+    }
+    // The three origins are `since` records on their formula lanes.
+    for (origins) |o| {
+        try t.expectEqualStrings("since", o.object.get("kind").?.string);
+        try t.expect(o.object.get("from").?.object.get("tick").?.integer > 0);
+    }
+}
+
+test "export-score --origins: a stdout score's companion is the sibling channel" {
+    const path = try Cli.repoPath(t.allocator, "corpus/place-tide/doc.sjon");
+    defer t.allocator.free(path);
+
+    var c = try Cli.invoke(&.{ "tempura", "export-score", path, "--origins" });
+    defer c.deinit();
+    try t.expectEqual(Cli.Exit.ok, c.code);
+    try t.expect(std.mem.indexOf(u8, c.out.written(), "(transport ") != null);
+    try t.expect(std.mem.startsWith(u8, c.err.written(), "{\"version\":1,\"writes\":["));
+}
+
+test "export-score --origins: a placement's own form is a placement, and a since has no outside rule" {
+    const a = t.allocator;
+    const path = try Cli.repoPath(a, "corpus/place-tide/doc.sjon");
+    defer a.free(path);
+
+    var c = try Cli.invoke(&.{ "tempura", "export-score", path, "--origins" });
+    defer c.deinit();
+    try t.expectEqual(Cli.Exit.ok, c.code);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, c.err.written(), .{});
+    defer parsed.deinit();
+    const writes = parsed.value.object.get("writes").?.array.items;
+    const origins = parsed.value.object.get("origins").?.array.items;
+
+    // A `(place …)`'s own contribution names the PLACEMENT. "No binding"
+    // is true of it too, as it is of a legacy clip's content, so only the
+    // role tells the two apart — and a `clip` key on it would send a host
+    // looking for a clip that is not there.
+    var named: usize = 0;
+    var clips: usize = 0;
+    for (writes) |wr| {
+        for (wr.object.get("contributions").?.array.items) |c2| {
+            const origin = c2.object.get("origin") orelse continue;
+            const role = c2.object.get("role").?.string;
+            if (std.mem.eql(u8, role, "placement")) {
+                try t.expect(origin.object.get("placement") != null);
+                try t.expect(origin.object.get("binding") == null);
+                try t.expect(origin.object.get("clip") == null);
+                named += 1;
+            }
+            if (origin.object.get("clip") != null) clips += 1;
+        }
+    }
+    try t.expect(named > 0);
+    // This document places by `(place …)` alone: nothing is a clip's.
+    try t.expectEqual(@as(usize, 0), clips);
+
+    // A `since` origin has one landmark and no window, so there is no
+    // outside rule to state: the document said none, and neither does
+    // the companion.
+    for (origins) |o| {
+        try t.expectEqualStrings("since", o.object.get("kind").?.string);
+        try t.expect(o.object.get("outside").? == .null);
+        try t.expect(o.object.get("until").? == .null);
+    }
+}
+
+test "export-score --origins: a legacy clip's own form and its content name the clip" {
+    const a = t.allocator;
+    const path = try Cli.repoPath(a, "corpus/tide-baseline/doc.sjon");
+    defer a.free(path);
+
+    var c = try Cli.invoke(&.{ "tempura", "export-score", path, "--origins" });
+    defer c.deinit();
+    try t.expectEqual(Cli.Exit.ok, c.code);
+    var parsed = try std.json.parseFromSlice(std.json.Value, a, c.err.written(), .{});
+    defer parsed.deinit();
+
+    // The other side of the rule above: a role that names neither a
+    // placement nor a binding, with no binding set, is the clip's — its
+    // own form with the index alone, its content with the child and the
+    // repeat — and never a placement.
+    var forms: usize = 0;
+    var content: usize = 0;
+    for (parsed.value.object.get("writes").?.array.items) |wr| {
+        for (wr.object.get("contributions").?.array.items) |c2| {
+            const origin = c2.object.get("origin") orelse continue;
+            if (origin.object.get("clip") == null) continue;
+            try t.expect(origin.object.get("placement") == null);
+            try t.expect(origin.object.get("binding") == null);
+            const role = c2.object.get("role").?.string;
+            if (std.mem.eql(u8, role, "clip")) {
+                try t.expectEqual(@as(usize, 1), origin.object.count());
+                forms += 1;
+            } else {
+                try t.expect(origin.object.get("child") != null);
+                try t.expect(origin.object.get("repeat") != null);
+                content += 1;
+            }
+        }
+    }
+    try t.expect(forms > 0);
+    try t.expect(content > 0);
 }
 
 test "export-score: an empty timeline validates but exporting it exits with an error" {

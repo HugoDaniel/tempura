@@ -1,0 +1,19 @@
+; Every way a bind's LANE is wrong, each at its own span: a name the
+; phrase does not declare (bind_lane_missing), a phrase lane no bind
+; names (bind_lane_count), and a computed lane a placement may not place
+; (bind_lane_kind). The launch lane binds soundly, so the golden shows
+; both what was refused and what survived.
+(timeline :title "Place bind errors" :length 16b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+
+(phrase :name jump :length 8b
+  (lane :name launch :kind events (event :at 0b))
+  (lane :name second :kind curve (keyframe :at 0b :value 0))
+  (lane :name calc :kind formula :expr (sin beat)))
+
+(place :phrase jump :at 0b
+  (bind :lane ghost :target ghostPacket :output packet :idle [0 -1 0 -1])
+  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+  (bind :lane calc :target fade))

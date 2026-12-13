@@ -1,0 +1,8 @@
+; A window written as a `progress` origin (see `doc.sjon`). The export
+; lowers both lanes to pacer expressions; the probes are the window's two
+; ends — 16b is 0 for both, 24b is 1 for both — and bar 0 before the
+; window, where the clamped lane is 0 and the unbounded one is negative.
+(export-score)
+(at :tick 0)
+(at :tick 738017280)
+(at :tick 1107025920)

@@ -1,0 +1,87 @@
+(timeline :title "Tide" :length 52b :end hold)
+
+; The conductor: a tempo change on the bar line, one meter throughout.
+(tempo-point :at 0q :qpm 120)
+(tempo-point :at 16q :qpm 166)
+(meter-point :at 0q :sig [4 4])
+
+; The one named cue. It is the drummer's accent and it does not move with
+; the picture: hitAge below is tied to it, not to the cut.
+(cue :name "Drum accent" :at 24b)
+
+; The windows. They are named for navigation; the lanes do not ask which
+; section they are in.
+(section :name wide :at 0b :dur 16b)
+(section :name close :at 16b :dur 8b)
+(section :name chorus :at 24b :dur 28b)
+
+; ---- the cut -------------------------------------------------------------
+; The selector the GPU guard reads. It is a PNGine control, not a uniform
+; field: the step-group `ensemble` in program.sjon runs the followers' mesh
+; pass only while it is 1. Held, so it is exactly 0 or 1 at every sample.
+(lane :name shot :kind curve :target stageLook
+  (keyframe :at 0b :value 0 :ease hold)
+  (keyframe :at 24b :value 1 :ease hold))
+
+; ---- signed time ---------------------------------------------------------
+; Ages are beats since an origin and may be negative. The call and the accent
+; ignore the cut: moving the chorus leaves both where they are.
+(lane :name call-time :kind formula :target callAge :expr (- beat 8))
+(lane :name hit-time :kind formula :target hitAge :expr (- beat 24))
+
+; The sea's one phase: 17 beats of it have passed when the close shot starts,
+; so the water keeps its phase through the push and only changes tempo.
+(lane :name sea-time :kind formula :target seaBeat :expr (+ 17 (- beat 16)))
+
+; ---- the camera ----------------------------------------------------------
+; The push in lands one beat before the cut and eases to rest; the pull out
+; starts on the cut and takes four beats. Both end at rest on the same anchor.
+(lane :name zoom :kind curve :target zoom
+  (keyframe :at 16b :value 1)
+  (keyframe :at 23b :value 2.8 :ease in-out-sine))
+(lane :name release-view :kind curve :target pullback
+  (keyframe :at 24b :value 0)
+  (keyframe :at 28b :value 1 :ease in-out-sine))
+
+; ---- the ensemble --------------------------------------------------------
+; Which formation is up: 0 train, 1 orbit, 2 crest. Each change happens while
+; every follower is back under the surface (recall reached 1 at 30b and 38b).
+(lane :name pattern-change :kind curve :target formation
+  (keyframe :at 0b :value 0 :ease hold)
+  (keyframe :at 30.5b :value 1 :ease hold)
+  (keyframe :at 38.5b :value 2 :ease hold))
+
+; One phrase places all three launches and their returns. It is one beat
+; shorter than its cycle is long on purpose: the pickup at 23b belongs to
+; the close shot.
+(phrase :name jump :length 8b
+  (lane :name launch :kind notes
+    (note :at 0b :dur 0.25b :key 60 :vel 100))
+  (lane :name return-home :kind curve
+    (keyframe :at 0b :value 0 :ease hold)
+    (keyframe :at 5b :value 0 :ease hold)
+    (keyframe :at 7b :value 1 :ease in-out-cubic)))
+
+; A trigger writes nothing before its first onset, so the packet needs an
+; idle value that is written on every sample from the start: phase 0,
+; index -1, gate 0, age -1. The launch lane then overwrites it from 23b on,
+; and the last explicit event keeps aging to the end.
+;
+; jumpPacket is a vec4f because that is what a note target carries on this
+; toolchain: [phase, index, exact gate, beats since the onset]. The shaders
+; read w for the age and never test a beat number of their own.
+(lane :name idle :kind curve :target jumpPacket
+  (keyframe :at 0b :value [0 -1 0 -1] :ease hold))
+(lane :name launch :kind notes :target jumpPacket
+  (clip :phrase jump :at 23b :repeat 2))
+
+; The return: nothing for five beats after a launch, then the followers go
+; back under over the next two.
+(lane :name return-home :kind curve :target recall
+  (clip :phrase jump :at 23b :repeat 2))
+
+; ---- the tail ------------------------------------------------------------
+; The water settles from 48b and is still by 51b, whatever the cut did.
+(lane :name rest :kind curve :target calm
+  (keyframe :at 48b :value 0)
+  (keyframe :at 51b :value 1 :ease in-out-sine))

@@ -1,0 +1,23 @@
+; Offsets edited, one relation at a time. A selection is a range of ONE
+; tick so each plan reaches a single form. One beat is 46 126 080 ticks.
+;
+; 1. The keyframe ON `(start lift)`, a beat later: it had no offset and
+;    gains `1b` — a decimal of one digit, so the gained offset is in
+;    beats. It still sits before the keyframe after it, so the move is a
+;    `set_keyword` and the comment above the form stays.
+(plan retime :args (a :sel (s :lanes [glow] :kinds [keyframe] :range [184504320 184504321]) :delta 46126080))
+
+; 2. The same keyframe TWO beats later: it passes the keyframe after it,
+;    so the move is a remove and an insert — and the rebuilt form carries
+;    the relation, the same spelling the branch above writes.
+(plan retime :args (a :sel (s :lanes [glow] :kinds [keyframe] :range [184504320 184504321]) :delta 92252160))
+
+; 3. The keyframe at `(at-cue hit 8t)`, three ticks later: it HAS an
+;    offset, so it keeps the unit — `11t` and not a beat spelling — and
+;    the landmark stays the cue.
+(plan retime :args (a :sel (s :lanes [glow] :kinds [keyframe] :range [230630408 230630409]) :delta 3))
+
+; 4. The placement, two beats later: `(start lift)` becomes
+;    `(start lift 2b)`, its `:repeat` and its binds untouched. A placement
+;    is a root a selection reaches by `"kinds": ["place"]`.
+(plan retime :args (a :sel (s :kinds [place]) :delta 92252160))

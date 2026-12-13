@@ -1,0 +1,12 @@
+; The Tide alternate, a SYMLINK to the plan's document: the same cut moved
+; from 24b to 26b, with the camera, pullback and formation following. The
+; probes are the same six musical questions the baseline asks, shifted to
+; the moved cut: 25b (the pickup), 26b (the cut), 27b, 28b, 30b and the
+; fractional formation change at 32.5b.
+(export-score)
+(at :tick 1153152000)
+(at :tick 1199278080)
+(at :tick 1245404160)
+(at :tick 1291530240)
+(at :tick 1383782400)
+(at :tick 1499097600)

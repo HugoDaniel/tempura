@@ -1,0 +1,24 @@
+; `reorder`: a `(section …)` declaration moved among the document's
+; roots. `doc.sjon` is the Tide design input with `close` already renamed
+; to `intake` — that rename's output, byte for byte, the same fixture the
+; CLI golden `edit-tide-reorder` reads — because the second `tempura edit`
+; needs the first one's document to stand in a file. One plan, two
+; actions: the root removed where it stands, its own value inserted
+; where the removal leaves room.
+;
+; 1. `intake` directly after `chorus`: the declarations read wide,
+;    chorus, intake — the order the absolute twin declares them in. The
+;    layout is the two actions' own: the root takes the run that led the
+;    lane it now stands in front of (the blank line), and the single
+;    newline that led IT leaves with the removal.
+(plan reorder :args (a :what section :name intake :after chorus))
+
+; 2. `wide` directly before `chorus`, on the document as it stands: it
+;    goes between the two, tight under `intake`.
+(plan reorder :args (a :what section :name wide :before chorus))
+
+; …already in that place is `edit_range_empty`, at the section.
+(plan reorder :args (a :what section :name intake :before chorus))
+
+; …and a name no section holds is said as a rename says it.
+(plan reorder :args (a :what section :name close :after chorus))

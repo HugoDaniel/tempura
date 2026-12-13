@@ -1,11 +1,15 @@
 ; The timeline vocabulary's provenance catalog (P99, plan 02).
 ;
-; One `(entry …)` per form `schema/tempura.sjon` declares — the eight
-; global heads and the three slot-locals under `(lane …)` — saying where
-; the concept comes from. tempura invents no semantics: every form is
-; Theatre's data model, RP-001's meta events, ITTECH's order list and
-; pattern rows, or pacer's form of the same meaning, renamed only when the
-; shorter name was already taken (plan 02, "Collisions, checked").
+; One `(entry …)` per form `schema/tempura.sjon` declares — the twelve
+; global heads (plan 02's eight, `place`, and the three relation forms
+; `start`, `end` and `at-cue`, which are heads only because a keyed form
+; value resolves its body against global forms) and the slot-locals
+; under `(lane …)` and `(place …)` — saying where the concept comes from.
+; tempura invents no
+; semantics: every form is Theatre's data model, RP-001's meta events,
+; ITTECH's order list and pattern rows, pacer's form of the same meaning,
+; or a DAW's arrangement markers, renamed only when the shorter name was
+; already taken (plan 02, "Collisions, checked").
 ;
 ; A test in `src/schema_tests.zig` checks the two files cover each other
 ; BOTH ways: a form with no entry has no provenance, and an entry naming
@@ -22,7 +26,7 @@
   :description "The provenance catalog for the tempura timeline vocabulary: one entry per form, naming the source the concept is taken from."
 
   (value-kind :name form-name
-    :description "A form declared by `schema/tempura.sjon` — a global head, or one of the slot-locals under (lane …)."
+    :description "A form declared by `schema/tempura.sjon` — a global head (plan 02's, `place`, or one of the three relation forms), or one of the slot-locals under (lane …) and (place …)."
     :underlying symbol)
 
   (value-kind :name origin
@@ -36,7 +40,9 @@
       (member :name ittech
         :description "ITTECH.TXT and the Impulse Tracker file format: the order list, patterns, rows and the file's own identity.")
       (member :name pacer
-        :description "pacer's score vocabulary — the form of the same meaning tempura exports to.")))
+        :description "pacer's score vocabulary — the form of the same meaning tempura exports to.")
+      (member :name daw
+        :description "A digital audio workstation's arrangement view: named markers that regions and automation are anchored to, so what is attached follows when the marker moves (Ableton Live's locators and REAPER's regions are the shape; cited, never ported).")))
 
   (form :name entry
     :description "One form's provenance."
@@ -49,7 +55,7 @@
     (key :name note :type string :optional true
       :description "Why the name differs, or what tempura changed.")))
 
-; ---- the eight global heads --------------------------------------------
+; ---- plan 02's eight global heads ----------------------------------------
 
 (entry :form timeline :origin pacer
   :source "(transport :bpm :meter :dur :end …)"
@@ -83,7 +89,12 @@
   :source "the pattern: a fixed-length fragment the order list places, over and over"
   :note "Generalised from a tracker pattern to a fragment of lanes, so a phrase is the reusable unit both a tracker and a DAW have. Named `phrase` because `pattern` is the it set's head and `clip` is the placement, not the fragment.")
 
-; ---- the three slot-locals under (lane …) ------------------------------
+(entry :form place :origin daw
+  :source "a pattern clip: one pattern placed as a unit, once or repeated, routed to several tracks"
+  :note "The arrangement move a clip cannot spell: one phrase, several targets, placed together and repeated as one window. Where a clip places the phrase's lane of the placing lane's name, a place's binds name the lanes and the targets they write. The events an events lane places are pacer's trigger events.")
+
+; ---- the slot-locals under (lane …) and (place …) ----------------------
+
 
 (entry :form note :origin rp-001
   :source "the 9n note-on / 8n note-off pair"
@@ -96,3 +107,32 @@
 (entry :form clip :origin ittech
   :source "the order list entry: a pattern id placed at a position in the song"
   :note "Generalised to place a phrase with a repeat count, an offset and a window, so a split clip's left half is expressible. :transpose is the tracker's own instrument-level transpose applied to placed notes.")
+
+(entry :form event :origin pacer
+  :source "(trigger :at [ … ]) — the explicit event positions a trigger schedules"
+  :note "A point with no pitch, velocity or duration: what a trigger schedules. Named `event` because `note` is the pitched form and `point` belongs to geometry. It lives inside a phrase like any other lane content, and only a (place …) gives it a target.")
+
+(entry :form bind :origin daw
+  :source "a pattern clip's per-track routing: the same pattern driving several tracks at once"
+  :note "One phrase lane and the target it writes, with pacer's own :output and the idle value that holds before the first event. Several binds make one placement, which is what the nearest ancestor — a DAW's pattern clip — does across tracks.")
+
+; ---- the three relation forms -------------------------------------------
+;
+; Heads, though they are never roots: a position written against a
+; landmark is a VALUE, and a keyed form value resolves its body against
+; global forms only. They are the DAW's half of the vocabulary — the
+; arrangement marker that regions and automation are locked to — and
+; tempura's answer to "move one section start and everything written
+; against it follows".
+
+(entry :form start :origin daw
+  :source "an arrangement marker that regions and automation are anchored to"
+  :note "The START edge of a section as a position value: `(start close)` is where the window `close` opens. A relation is resolved once per document by dependency order, never re-read per consumer.")
+
+(entry :form end :origin daw
+  :source "a region's closing edge, which automation may be attached to"
+  :note "The END edge of a section, however it is closed: `(end close -1b)` is one beat before the window shuts, with :dur and with :until alike.")
+
+(entry :form at-cue :origin daw
+  :source "a named cue marker that a launch or a change is locked to"
+  :note "A cue by its :id — `(at-cue accent 0.25b)` — so a cue is a landmark and not only a label. Named with the head it has rather than `cue-ref`: a form is what a document writes, and `at-cue` reads as the relation it spells.")

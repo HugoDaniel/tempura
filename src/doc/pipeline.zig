@@ -1877,6 +1877,62 @@ test "pipeline.build: the same document builds to a .it that dumps back essence-
     try testing.expect(std.mem.indexOf(u8, got.text, "; a native piece") != null);
 }
 
+test "pipeline.build: a document with a placement carries it through both residues" {
+    // Tide slice 3: a placement is timeline-tier text, so both residues
+    // must carry it even though this slice's renderers write no writer
+    // for it. The dump reads back the same document, placement and
+    // events included.
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+
+    const source: [:0]const u8 =
+        \\(timeline :title "placed" :length 12b)
+        \\
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events
+        \\    (event :at 0b)
+        \\    (event :at 4b))
+        \\  (lane :name return-home :kind curve
+        \\    (keyframe :at 0b :value 0)))
+        \\(lane :name shot :kind curve
+        \\  (keyframe :at 0b :value 0))
+        \\(place :phrase jump :at 4b :repeat 2
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+        \\  (bind :lane return-home :target recall))
+    ;
+    var fx = try ready(gpa, &schema, source);
+    defer fx.deinit();
+    try testing.expectEqual(@as(usize, 1), fx.res.doc.places.len);
+
+    for ([_]Doc.AnchorKind{ .smf, .it }) |kind| {
+        var built = try build(gpa, &schema, source, &fx.res.doc, &fx.derived, kind, .{});
+        defer built.deinit();
+        try testing.expect(!built.diags.hasErrors());
+
+        var got = try dump(gpa, &schema, built.bytes, kind, .{});
+        defer got.deinit();
+        try testing.expectEqual(reconcile.Rule.restored, got.rule);
+        try testing.expect(!got.diags.hasErrors());
+
+        var tier_free = got.doc;
+        tier_free.anchors = &.{};
+        tier_free.midi = &.{};
+        tier_free.it = &.{};
+        try testing.expect(tier_free.eql(&fx.res.doc));
+        try testing.expectEqual(@as(usize, 1), got.doc.places.len);
+        try testing.expectEqual(@as(usize, 2), got.doc.phrases[0].lanes[0].events.len);
+        // The essence reprint is SJON's layout, not the canonical
+        // printer's: the forms are there, their line breaks are not
+        // promised.
+        try testing.expect(std.mem.indexOf(u8, got.text, "(place") != null);
+        try testing.expect(std.mem.indexOf(u8, got.text, "(event") != null);
+    }
+}
+
 test "pipeline.build: --no-residue writes a file that carries nothing of its own" {
     const gpa = testing.allocator;
     var schema = try Schema.load(gpa);

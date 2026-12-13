@@ -17,7 +17,13 @@
 // still a value an editor can show, and it is what lets a host attach an
 // anchor's bytes to a document that just told it they were missing.
 
-import { decodeDiagnostics, decodeMap, decodePlayhead, decodeTimeline } from './blobs.js';
+import {
+  decodeDiagnostics,
+  decodeMap,
+  decodeOrigins,
+  decodePlayhead,
+  decodeTimeline,
+} from './blobs.js';
 
 // sjon.wasm's executable-plugin dispatch import. tempura documents never
 // declare `:impl "wasm:…"` plugins, so this is never called for a valid
@@ -35,6 +41,9 @@ const KINDS = /** @type {const} */ (['mid', 'it']);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
+/** A revision as the module spells it: 64 lowercase hex characters. */
+const REVISION = /^[0-9a-f]{64}$/;
+
 /** @typedef {import('./types.js').TempuraExports} TempuraExports */
 /** @typedef {import('./types.js').Diagnostic} Diagnostic */
 /** @typedef {import('./types.js').LoadResult} LoadResult */
@@ -44,6 +53,7 @@ const decoder = new TextDecoder();
 /** @typedef {import('./types.js').Kind} Kind */
 /** @typedef {import('./types.js').SnapGrid} SnapGrid */
 /** @typedef {import('./types.js').ScoreOptions} ScoreOptions */
+/** @typedef {import('./types.js').HandedList} HandedList */
 
 export class Tempura {
   /** @type {TempuraExports} The pinned tpr_* ABI surface. */
@@ -267,6 +277,31 @@ export class Tempura {
   }
 
   /**
+   * The live document's revision: the SHA-256 of its text, as 64 lowercase
+   * hex characters — what `crypto.createHash('sha256')` gives `text`'s
+   * bytes, so a host can hold one without asking. Two texts with one
+   * revision are the same document, and a re-layout is a new one.
+   *
+   * It is what a transaction's `{ revision }` option names, and what
+   * `plan()` reports beside a plan: an edit asked of a document that has
+   * moved on is refused with `plan_stale` instead of landing on whatever
+   * its addresses now name.
+   *
+   * Null when nothing is loaded (and `diagnostics` says so).
+   *
+   * @returns {string | null}
+   */
+  revision() {
+    const e = this.#exports;
+    const len = e.tpr_revision();
+    if (len === 0) {
+      this.diagnostics = this.#readDiags();
+      return null;
+    }
+    return decoder.decode(new Uint8Array(e.memory.buffer, e.tpr_outPtr(), len));
+  }
+
+  /**
    * Plan one operation (`./ops` builds them) without touching the
    * document: the actions come back as `Plan.text()` spells them, and a
    * plan that was not refused is HELD so `apply()` commits exactly what
@@ -278,16 +313,28 @@ export class Tempura {
    * only that there was nothing to answer with: nothing loaded, the ask
    * was not an operation, or the actions did not fit the out zone.
    *
+   * `revision` is the revision of the document the plan was made against
+   * (`revision()` at that moment; null when nothing was planned). Hand
+   * the pair back — `apply({ revision, actions })` — and the list is
+   * refused with `plan_stale` if the document has moved since.
+   *
    * Never a throw: an operation is user input like any other.
    *
    * @param {object | string} op
    * @returns {PlanResult}
    */
   plan(op) {
+    // Asked before the plan is: `tpr_revision` writes the out zone the
+    // actions are about to land in.
+    const madeAgainst = this.revision();
     const len = this.#writeOp(op);
     const out = this.#exports.tpr_plan(len);
     this.diagnostics = this.#readDiags();
-    return { actions: out === 0 ? '' : this.#outText(out), diagnostics: this.diagnostics };
+    return {
+      actions: out === 0 ? '' : this.#outText(out),
+      diagnostics: this.diagnostics,
+      revision: out === 0 ? null : madeAgainst,
+    };
   }
 
   /**
@@ -305,16 +352,83 @@ export class Tempura {
    *   underneath a plan gets whatever those addresses now name.
    * - an OPERATION (a JSON object, `./ops` builds them) — planned and
    *   applied in one call, the CLI's `edit --op`.
+   * - `{ revision, actions }` — the list `plan()` handed back WITH the
+   *   revision it was made at, the pair to keep when the commit is not
+   *   immediate. It applies only while the document is still at that
+   *   revision; otherwise `status` is 1 with `plan_stale`, and `text` is
+   *   unchanged.
    *
    * A plan the engine refused never reaches the document: `status` is 1,
    * `diagnostics` says why, and `text` is unchanged.
    *
-   * @param {object | ReadonlyArray<object> | string} [op]
+   * @param {object | ReadonlyArray<object> | HandedList | string} [op]
    * @returns {LoadResult}
    */
   apply(op) {
-    const len = op === undefined ? 0 : this.#writeOp(op);
-    return this.#settle(this.#exports.tpr_apply(len));
+    if (op === undefined) return this.#settle(this.#exports.tpr_apply(0));
+    return this.#settle(this.#exports.tpr_apply(this.#writeOp(handedJson(op))));
+  }
+
+  /**
+   * Several operations as ONE transaction, all of them or none: each is
+   * planned over the document the one before it produced — reopened from
+   * its own text — and the document is committed only if every step's
+   * opens clean. So the second operation may name what the first made:
+   *
+   *   applyTransaction([
+   *     ops.rename({ what: 'section', from: 'close', to: 'intake' }),
+   *     ops.reorder({ name: 'intake', after: 'chorus' }),
+   *   ]);
+   *
+   * `revision`, when given, is the revision the document must be at
+   * (`revision()`, as a host was told it): any other document is refused
+   * with `plan_stale` before a step is planned.
+   *
+   * A refused step — an operation that is not one, a plan the engine
+   * refused, a document that does not open — answers `ok: false` with
+   * `status: 1`: `diagnostics[0]` names the step, and what follows is that
+   * step's own report. Nothing is written. A committed transaction is
+   * what `undo()` takes back.
+   *
+   * A throw here is a HOST bug and not an answer about the document: `ops`
+   * must be a non-empty array and `revision` a revision.
+   *
+   * @param {ReadonlyArray<object>} ops Operations (`./ops` builds them),
+   *   in order.
+   * @param {{ revision?: string }} [opts]
+   * @returns {LoadResult}
+   */
+  applyTransaction(ops, { revision } = {}) {
+    if (!Array.isArray(ops) || ops.length === 0) {
+      throw new TypeError('tempura: applyTransaction takes a non-empty array of operations');
+    }
+    if (revision !== undefined && !REVISION.test(revision)) {
+      throw new TypeError(`tempura: ${revision} is not a revision (64 hex characters)`);
+    }
+    const payload = `{"ops":${JSON.stringify(ops)}${
+      revision === undefined ? '' : `,"revision":${JSON.stringify(revision)}`
+    }}`;
+    return this.#settle(this.#exports.tpr_transaction(this.#writeOp(payload)));
+  }
+
+  /**
+   * One step back: the document as it was before the last transaction
+   * `applyTransaction()` committed.
+   *
+   * It answers only while the document is still the one that transaction
+   * left — checked and restored in one call, so there is no moment in
+   * between for the document to move. Past that it is `ok: false` with
+   * `status: 1` and a `plan_stale` diagnostic naming both revisions, and
+   * `text` is unchanged: after a further `apply()`, or after an undo that
+   * already happened. `status: 2` when no transaction is remembered.
+   *
+   * One level, and no redo: the next committed transaction is the only
+   * thing remembered.
+   *
+   * @returns {LoadResult}
+   */
+  undo() {
+    return this.#settle(this.#exports.tpr_undo());
   }
 
   /**
@@ -352,6 +466,30 @@ export class Tempura {
     this.diagnostics = this.#readDiags();
     if (len === 0) return null;
     return decodeMap(new Uint8Array(e.memory.buffer, e.tpr_mapPtr(), len).slice());
+  }
+
+  /**
+   * The versioned companion to `exportScore()`'s position map: for every
+   * mapped position that has something to say, what each contributing
+   * span is (a role, and on the four relation roles its edge) and — for a
+   * placed write — the `(place …)`/`(bind …)`/phrase child/repeat that
+   * put it there; plus every formula lane origin the export lowered, with
+   * the tick each end landed on and the form that declares its landmark.
+   *
+   * It shares wasm's map zone with `exportScoreMap()`, so call it AFTER
+   * reading (or copying) the map: the map is valid only until this call.
+   * Call both with the same options — `writes[].entry` indexes the map's
+   * entries. Null when nothing is loaded, the score was refused, or the
+   * companion is past the zone; `diagnostics` says which.
+   * @param {ScoreOptions} [opts]
+   * @returns {import('./types.js').ScoreOrigins | null}
+   */
+  exportScoreOrigins(opts = {}) {
+    const e = this.#exports;
+    const len = e.tpr_exportScoreOrigins(scoreFlags(opts));
+    this.diagnostics = this.#readDiags();
+    if (len === 0) return null;
+    return decodeOrigins(new Uint8Array(e.memory.buffer, e.tpr_mapPtr(), len).slice());
   }
 
   /**
@@ -436,6 +574,33 @@ export class Tempura {
     if (len === 0) return [];
     return decodeDiagnostics(new Uint8Array(e.memory.buffer, e.tpr_diagPtr(), len).slice());
   }
+}
+
+/**
+ * `apply()`'s payload as the module reads it: what was given, unless it is
+ * the `{ revision, actions }` pair `plan()` hands back — then the JSON
+ * object that carries both. A string of actions is spliced in as the JSON
+ * it already is, so `apply({ revision, actions: plan(op).actions })` is a
+ * pass-through like `apply(plan(op).actions)`.
+ *
+ * @param {object | ReadonlyArray<object> | HandedList | string} op
+ * @returns {object | string}
+ */
+function handedJson(op) {
+  if (typeof op !== 'object' || op === null || Array.isArray(op)) return op;
+  if (!('actions' in op) || 'op' in op) return op;
+  const { actions, revision } = /** @type {HandedList} */ (op);
+  if (revision !== undefined && !REVISION.test(revision)) {
+    throw new TypeError(`tempura: ${revision} is not a revision (64 hex characters)`);
+  }
+  if (typeof actions !== 'string' && !Array.isArray(actions)) {
+    throw new TypeError(
+      'tempura: { revision, actions } takes an action list (a string or an array)',
+    );
+  }
+  const list = typeof actions === 'string' ? actions : JSON.stringify(actions);
+  const stated = revision === undefined ? '' : `"revision":${JSON.stringify(revision)},`;
+  return `{${stated}"actions":${list}}`;
 }
 
 /**

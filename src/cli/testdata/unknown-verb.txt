@@ -3,7 +3,7 @@
 exit: 2
 --- stdout (0 bytes)
 
---- stderr (3759 bytes)
+--- stderr (4381 bytes)
 tempura: unknown verb `timing`
 
 tempura — the timeline as a value: SJON documents, `.mid` and `.it`.
@@ -17,7 +17,7 @@ Usage:
   tempura timeline DOC [-o MAP]    The TimeMap as data.
   tempura export-score DOC [-o S]  The pacer score skeleton.
   tempura inline DOC [-o DOC]      An anchor's tiers, dumped into the document.
-  tempura edit DOC --op JSON       Plan and apply one operation.
+  tempura edit DOC --op JSON       Plan and apply an edit, or undo one.
   tempura at DOC --seconds S       One playhead answer, decoded.
   tempura check-residue FILE       What a file carries, and whether it still agrees.
 
@@ -56,6 +56,8 @@ Options for export-score:
   --max-keys-per-track N  The per-track share of pacer's key budget.
   --map                   A .map sidecar of the emitted positions: -o's
                           path plus .map, or stderr for a stdout score.
+  --origins               A .origins sidecar of the companion's writes and
+                          origins, by --map's own rule.
   --section-markers       Also a .mid build's section markers (see above).
 
 Options for at:
@@ -69,6 +71,13 @@ Options for edit:
   --op JSON               The operation (see `edit/edit.zig`'s header).
   --select JSON           A selection object, merged into the operation's :sel.
   --dry-run               Print the actions instead of the edited document.
+  --ops JSON              A JSON array of operations, applied as one
+                          transaction: all of them, or none.
+  --expect REV            Refuse unless the document is at this revision,
+                          the SHA-256 of its bytes, 64 hex digits.
+  --record PATH           After the edit, write what an undo needs.
+  --undo RECORD           Put back the document a record remembers, while
+                          the document is still the one its edit left.
 
   -o PATH                 Where the artifact goes.
   -h, --help              Show this help.

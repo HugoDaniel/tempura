@@ -1,0 +1,411 @@
+{
+  "format": "tide-score-points/1",
+  "note": "Hand-derived from the timeline's lanes. The runner checks the packed score at these exact musical ticks, and every host sample of every edit against the same rules written out as code (tools/score-oracle.mjs). `jumpPacket` is [phase, index, exact gate, age in beats]; its phase is the age over the phrase's 8 beats, held at 1.",
+  "tolerance": 5e-05,
+  "musicalTicksPerBeat": 180180,
+  "rules": {
+    "stageLook": "0 until the cut, 1 from it",
+    "callAge": "beat - 8",
+    "hitAge": "beat - 24",
+    "seaBeat": "beat + 1",
+    "zoom": "1 to 16b, then in-out-sine to 2.8 one beat before the cut, then held there: the camera comes back through pullback, in the shader",
+    "pullback": "in-out-sine from 0 at the cut to 1 four beats later",
+    "formation": "0, then 1 at cut+6.5, then 2 at cut+14.5 (held)",
+    "calm": "in-out-sine from 0 at 48b to 1 at 51b",
+    "recall": "in-out-cubic from 0 at launch+5 to 1 at launch+7; 0 before any launch",
+    "jumpPacket": "idle [0,-1,0,-1] before the first launch; from a launch, [phase, launch index, 1 on the exact onset tick else 0, age]. The phase is the age over the 8 beats of the phrase, except for the last launch, whose phase is 1 from its onset"
+  },
+  "cuts": {
+    "baseline": {
+      "cut": 24,
+      "zoomEnds": 23,
+      "pullback": [
+        24,
+        28
+      ],
+      "patternChanges": [
+        30.5,
+        38.5
+      ],
+      "launches": [
+        23,
+        31,
+        39
+      ]
+    },
+    "alternate": {
+      "cut": 26,
+      "zoomEnds": 25,
+      "pullback": [
+        26,
+        30
+      ],
+      "patternChanges": [
+        32.5,
+        40.5
+      ],
+      "launches": [
+        25,
+        33,
+        41
+      ]
+    }
+  },
+  "exactTicks": [
+    {
+      "edit": "baseline",
+      "beat": 22.999,
+      "stageLook": 0,
+      "jumpPacket": [
+        0,
+        -1,
+        0,
+        -1
+      ],
+      "recall": 0,
+      "hitAge": -1.001
+    },
+    {
+      "edit": "baseline",
+      "beat": 23,
+      "stageLook": 0,
+      "jumpPacket": [
+        0,
+        0,
+        1,
+        0
+      ],
+      "recall": 0
+    },
+    {
+      "edit": "baseline",
+      "beat": 23.5,
+      "stageLook": 0,
+      "jumpPacket": [
+        0.0625,
+        0,
+        0,
+        0.5
+      ],
+      "recall": 0,
+      "zoom": 2.8,
+      "pullback": 0,
+      "hitAge": -0.5
+    },
+    {
+      "edit": "baseline",
+      "beat": 23.999,
+      "stageLook": 0,
+      "pullback": 0
+    },
+    {
+      "edit": "baseline",
+      "beat": 24,
+      "stageLook": 1,
+      "jumpPacket": [
+        0.125,
+        0,
+        0,
+        1
+      ],
+      "pullback": 0,
+      "hitAge": 0
+    },
+    {
+      "edit": "baseline",
+      "beat": 28,
+      "recall": 0,
+      "jumpPacket": [
+        0.625,
+        0,
+        0,
+        5
+      ]
+    },
+    {
+      "edit": "baseline",
+      "beat": 29,
+      "recall": 0.5
+    },
+    {
+      "edit": "baseline",
+      "beat": 30,
+      "recall": 1,
+      "jumpPacket": [
+        0.875,
+        0,
+        0,
+        7
+      ]
+    },
+    {
+      "edit": "baseline",
+      "beat": 30.5,
+      "formation": 1,
+      "recall": 1,
+      "jumpPacket": [
+        0.9375,
+        0,
+        0,
+        7.5
+      ]
+    },
+    {
+      "edit": "baseline",
+      "beat": 31,
+      "jumpPacket": [
+        0,
+        1,
+        1,
+        0
+      ],
+      "recall": 0
+    },
+    {
+      "edit": "baseline",
+      "beat": 38,
+      "recall": 1
+    },
+    {
+      "edit": "baseline",
+      "beat": 38.5,
+      "formation": 2,
+      "recall": 1
+    },
+    {
+      "edit": "baseline",
+      "beat": 39,
+      "jumpPacket": [
+        1,
+        2,
+        1,
+        0
+      ],
+      "recall": 0
+    },
+    {
+      "edit": "baseline",
+      "beat": 40,
+      "jumpPacket": [
+        1,
+        2,
+        0,
+        1
+      ],
+      "recall": 0,
+      "formation": 2
+    },
+    {
+      "edit": "baseline",
+      "beat": 46,
+      "recall": 1,
+      "jumpPacket": [
+        1,
+        2,
+        0,
+        7
+      ]
+    },
+    {
+      "edit": "baseline",
+      "beat": 48,
+      "recall": 1,
+      "jumpPacket": [
+        1,
+        2,
+        0,
+        9
+      ],
+      "calm": 0
+    },
+    {
+      "edit": "baseline",
+      "beat": 52,
+      "recall": 1,
+      "jumpPacket": [
+        1,
+        2,
+        0,
+        13
+      ],
+      "calm": 1,
+      "zoom": 2.8,
+      "pullback": 1,
+      "formation": 2,
+      "seaBeat": 53
+    },
+    {
+      "edit": "alternate",
+      "beat": 24,
+      "stageLook": 0,
+      "jumpPacket": [
+        0,
+        -1,
+        0,
+        -1
+      ],
+      "recall": 0,
+      "hitAge": 0
+    },
+    {
+      "edit": "alternate",
+      "beat": 24.999,
+      "stageLook": 0
+    },
+    {
+      "edit": "alternate",
+      "beat": 25,
+      "jumpPacket": [
+        0,
+        0,
+        1,
+        0
+      ],
+      "recall": 0,
+      "zoom": 2.8
+    },
+    {
+      "edit": "alternate",
+      "beat": 25.5,
+      "jumpPacket": [
+        0.0625,
+        0,
+        0,
+        0.5
+      ],
+      "recall": 0,
+      "stageLook": 0
+    },
+    {
+      "edit": "alternate",
+      "beat": 26,
+      "stageLook": 1,
+      "jumpPacket": [
+        0.125,
+        0,
+        0,
+        1
+      ],
+      "recall": 0,
+      "hitAge": 2,
+      "seaBeat": 27
+    },
+    {
+      "edit": "alternate",
+      "beat": 32.5,
+      "formation": 1,
+      "recall": 1
+    },
+    {
+      "edit": "alternate",
+      "beat": 33,
+      "jumpPacket": [
+        0,
+        1,
+        1,
+        0
+      ],
+      "recall": 0
+    },
+    {
+      "edit": "alternate",
+      "beat": 40.5,
+      "formation": 2,
+      "recall": 1
+    },
+    {
+      "edit": "alternate",
+      "beat": 41,
+      "jumpPacket": [
+        1,
+        2,
+        1,
+        0
+      ],
+      "recall": 0
+    },
+    {
+      "edit": "alternate",
+      "beat": 48,
+      "recall": 1,
+      "jumpPacket": [
+        1,
+        2,
+        0,
+        7
+      ],
+      "calm": 0
+    },
+    {
+      "edit": "repeat-2",
+      "beat": 38.5,
+      "formation": 2,
+      "recall": 1,
+      "jumpPacket": [
+        1,
+        1,
+        0,
+        7.5
+      ]
+    },
+    {
+      "edit": "repeat-2",
+      "beat": 39,
+      "jumpPacket": [
+        1,
+        1,
+        0,
+        8
+      ],
+      "recall": 1,
+      "stageLook": 1
+    },
+    {
+      "edit": "repeat-2",
+      "beat": 40,
+      "jumpPacket": [
+        1,
+        1,
+        0,
+        9
+      ],
+      "recall": 1,
+      "formation": 2
+    },
+    {
+      "edit": "repeat-2",
+      "beat": 46,
+      "jumpPacket": [
+        1,
+        1,
+        0,
+        15
+      ],
+      "recall": 1
+    },
+    {
+      "edit": "repeat-2",
+      "beat": 52,
+      "jumpPacket": [
+        1,
+        1,
+        0,
+        21
+      ]
+    }
+  ],
+  "edits": {
+    "rename-close": {
+      "values": "identical to the baseline at every host sample",
+      "scenes": [
+        "wide",
+        "intake",
+        "chorus"
+      ]
+    },
+    "undo": {
+      "source": "byte-identical to corpus/tide/reference/timeline.piece.sjon",
+      "packedScore": "byte-identical to the baseline's score.pacb"
+    }
+  }
+}

@@ -1,0 +1,53 @@
+; The Tide cut written with slice 1's relations: `docs/plans/tide/proposed.sjon`
+; reduced to what is supported today. Sections close on named landmarks,
+; cues carry `:id`s a relation can name, and the curve keys and the two
+; clips sit on `(start …)` / `(end …)` instead of literals. The formula
+; lanes keep baseline's literal expressions: a relation inside an `:expr`
+; is pacer's expression, not a position. The literal twin is
+; `docs/plans/tide/absolute/baseline.sjon`; the export is the same from
+; the `(transport …)` line on, cue comments aside.
+(timeline :title "Tide" :length 52b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(tempo-point :at 16q :qpm 166)
+(meter-point :at 0q :sig [4 4])
+
+(cue :id call :name "First call" :at 8b)
+(cue :id accent :name "Drum accent" :at 24b)
+
+(section :name wide :at 0b :until (start close))
+(section :name close :at 16b :until (start chorus))
+(section :name chorus :at 24b :until 52b)
+
+(lane :name shot :kind curve :target stageLook
+  (keyframe :at 0b :value 0 :ease hold)
+  (keyframe :at (start chorus) :value 1 :ease hold))
+(lane :name call-time :kind formula :target callAge :expr (- beat 8))
+(lane :name hit-time :kind formula :target hitAge :expr (- beat 24))
+(lane :name sea-time :kind formula :target seaBeat :expr (+ 17 (- beat 16)))
+(lane :name zoom :kind curve :target zoom
+  (keyframe :at (start close) :value 1)
+  (keyframe :at (end close -1b) :value 2.8 :ease in-out-sine))
+(lane :name release-view :kind curve :target pullback
+  (keyframe :at (start chorus) :value 0)
+  (keyframe :at (start chorus 4b) :value 1 :ease in-out-sine))
+(lane :name pattern-change :kind curve :target formation
+  (keyframe :at 0b :value 0 :ease hold)
+  (keyframe :at (start chorus 6.5b) :value 1 :ease hold)
+  (keyframe :at (start chorus 14.5b) :value 2 :ease hold))
+(phrase :name jump :length 8b
+  (lane :name launch :kind notes
+    (note :at 0b :dur 0.25b :key 60 :vel 100))
+  (lane :name return-home :kind curve
+    (keyframe :at 0b :value 0 :ease hold)
+    (keyframe :at 5b :value 0 :ease hold)
+    (keyframe :at 7b :value 1 :ease in-out-cubic)))
+(lane :name idle :kind curve :target jumpPacket
+  (keyframe :at 0b :value [0 -1 0 -1] :ease hold))
+(lane :name launch :kind notes :target jumpPacket
+  (clip :phrase jump :at (start chorus -1b) :repeat 3))
+(lane :name return-home :kind curve :target recall
+  (clip :phrase jump :at (start chorus -1b) :repeat 3))
+(lane :name rest :kind curve :target calm
+  (keyframe :at (end chorus -4b) :value 0)
+  (keyframe :at (end chorus -1b) :value 1 :ease in-out-sine))

@@ -64,6 +64,7 @@ const sjon = @import("sjon");
 
 const Diag = @import("../Diag.zig");
 const Doc = @import("../doc/Value.zig");
+const Pos = @import("../time/Pos.zig");
 const TimeMap = @import("../time/TimeMap.zig");
 const toSjon = @import("../doc/toSjon.zig");
 const essence = @import("essence.zig");
@@ -493,24 +494,66 @@ const Tailer = struct {
         try self.keep();
     }
 
+    /// A section as the canonical printer writes it: closed by the
+    /// position its author wrote when it is a `:until`, and by its length
+    /// otherwise.
     fn section(self: *Tailer, s: Doc.Section) Error!void {
         try self.raw("(section :name ");
         try self.symbol(s.name);
         try self.raw(" :at ");
-        try self.pos(s.at);
-        try self.raw(" :dur ");
-        try self.pos(s.dur);
+        try self.position(s.at, s.at_rel);
+        if (s.until) |until| {
+            try self.raw(" :until ");
+            switch (until) {
+                .literal => |lit| try self.literal(lit),
+                .relation => |rel| try self.relation(rel),
+            }
+        } else {
+            try self.raw(" :dur ");
+            try self.pos(s.dur);
+        }
         try self.raw(")");
         try self.commit(group_section);
     }
 
+    /// `:id` first, as the printer writes it.
     fn cue(self: *Tailer, c: Doc.Cue) Error!void {
-        try self.raw("(cue :name ");
+        try self.raw("(cue");
+        if (c.id) |id| {
+            try self.raw(" :id ");
+            try self.symbol(id);
+        }
+        try self.raw(" :name ");
         try self.string(c.name);
         try self.raw(" :at ");
-        try self.pos(c.at);
+        try self.position(c.at, c.at_rel);
         try self.raw(")");
         try self.commit(group_cue);
+    }
+
+    /// A relation in the canonical printer's spelling — the one owner,
+    /// `toSjon.appendRelation` — fed through `byte` like every other byte
+    /// of the tail, so a landmark's name reverses exactly (`parseTail`).
+    fn relation(self: *Tailer, rel: Doc.Relation) Error!void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.gpa);
+        try toSjon.appendRelation(self.gpa, &text, rel);
+        for (text.items) |c| try self.byte(c);
+    }
+
+    /// A `:until` literal, the same way.
+    fn literal(self: *Tailer, lit: Pos.Literal) Error!void {
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(self.gpa);
+        try toSjon.appendLiteral(self.gpa, &text, lit);
+        for (text.items) |c| try self.byte(c);
+    }
+
+    /// The `:at` of a landmark: the relation it was written as, or the
+    /// tick by plan 03's rule.
+    fn position(self: *Tailer, at: i64, rel: ?Doc.Relation) Error!void {
+        if (rel) |r| return self.relation(r);
+        return self.pos(at);
     }
 
     /// A lane's DECLARATION: what it is, what it drives, where it is
@@ -822,6 +865,72 @@ fn loadExample(gpa: Allocator, schema: *const Schema, source: [:0]const u8) !fro
     }
     if (unexpected) return error.UnexpectedDiagnostics;
     return res;
+}
+
+/// A document of relations: the landmark forms the tail carries, each
+/// written against another.
+///
+/// No tempo or meter point, on purpose. The tail carries none (plan 04's
+/// list), so a read-back would differ from a document that had them in
+/// exactly those two tables; without them the two documents are the same
+/// one — on the placeholder's 120 quarter notes a minute in `[4 4]`, which
+/// says so, twice, on both loads.
+const relation_source =
+    \\(timeline :length 16bar)
+    \\(section :name close :at 16b :dur 8b)
+    \\(section :name chorus :at 24b :until 52b)
+    \\(section :name tail :at 40b :until (end chorus))
+    \\(section :name top :at (start chorus) :dur 1b)
+    \\(cue :id accent :name "Drum accent" :at 24b)
+    \\(cue :name "plain" :at (end close -1b))
+    \\
+;
+
+/// `line` is a line of a tail, which ends every line with IT's own CR.
+fn expectTailLine(bytes: []const u8, line: []const u8) !void {
+    var rest: []const u8 = bytes;
+    while (rest.len > 0) {
+        const eol = std.mem.indexOfScalar(u8, rest, newline) orelse rest.len;
+        if (std.mem.eql(u8, rest[0..eol], line)) return;
+        rest = rest[@min(eol + 1, rest.len)..];
+    }
+    std.debug.print("\nthe tail has no line `{s}`:\n{s}\n", .{ line, bytes });
+    return error.LineNotWritten;
+}
+
+test "it: the tail carries a relation, a :until and a cue's :id as the printer spells them" {
+    // The tail is a summary a later load reads back from. A section
+    // written against a landmark is therefore written as that relation
+    // here too — the printer's one spelling — and not as the tick it
+    // happens to sit on today.
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+    var res = try fromSjon.fromSource(gpa, &schema, relation_source, null);
+    defer res.deinit();
+    try testing.expectEqual(@as(usize, 2), res.diags.items().len);
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.tempo_map_invalid));
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.meter_map_invalid));
+
+    var t = try tail(gpa, &res.doc, &res.map);
+    defer t.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), t.diags.items().len);
+
+    try expectTailLine(t.bytes, "(section :name close :at 4bar :dur 2bar)");
+    try expectTailLine(t.bytes, "(section :name chorus :at 6bar :until 52b)");
+    try expectTailLine(t.bytes, "(section :name tail :at 10bar :until (end chorus))");
+    try expectTailLine(t.bytes, "(section :name top :at (start chorus) :dur 1q)");
+    try expectTailLine(t.bytes, "(cue :id accent :name \"Drum accent\" :at 6bar)");
+    try expectTailLine(t.bytes, "(cue :name \"plain\" :at (end close -1b))");
+
+    // …and read back, it is the same document — the same two complaints
+    // about the conductor it never carried, and nothing more.
+    const text = try parseTail(gpa, t.bytes);
+    defer gpa.free(text);
+    var again = try fromSjon.fromSource(gpa, &schema, text, null);
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 2), again.diags.items().len);
+    try testing.expect(res.doc.eql(&again.doc));
 }
 
 test "it: the chunk is the record list, framed, in plan 04's order" {

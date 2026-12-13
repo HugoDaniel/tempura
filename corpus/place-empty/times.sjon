@@ -1,0 +1,3 @@
+; The one warning is in the score; the echo stays clean.
+(export-score)
+(at :tick 0)

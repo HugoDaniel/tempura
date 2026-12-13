@@ -1,4 +1,5 @@
-//! One document, three ways, for this part's tests.
+//! One document, three ways, for this part's tests — and the two loaders
+//! the transaction's tests hand it.
 //!
 //! Every test here starts from the same three values: the SOURCE (the
 //! bytes an edit splices into), the `Doc` (what an operation reads), and
@@ -12,11 +13,13 @@
 const std = @import("std");
 const sjon = @import("sjon");
 
+const Diag = @import("../Diag.zig");
 const Schema = @import("../Schema.zig");
 const doc = @import("../doc/doc.zig");
 
 const Plan = @import("Plan.zig");
 const apply = @import("apply.zig");
+const transaction = @import("transaction.zig");
 
 pub const Fixture = struct {
     gpa: std.mem.Allocator,
@@ -91,6 +94,121 @@ pub const Fixture = struct {
 
     pub fn doc_(self: *const Fixture) *const doc.Doc {
         return &self.loaded.doc;
+    }
+};
+
+/// The Tide design input, repo-relative: the document the plan's
+/// acceptance is about, and the one the transaction renames and reorders.
+pub const tide_proposal = "docs/plans/tide/proposed.sjon";
+
+/// A repo file's bytes, NUL-terminated — a document read the way a host
+/// reads one. The caller frees.
+pub fn readRepo(gpa: std.mem.Allocator, rel: []const u8) ![:0]u8 {
+    const root = @import("build_options").repo_root;
+    const path = try std.fs.path.join(gpa, &.{ root, rel });
+    defer gpa.free(path);
+    return std.Io.Dir.cwd().readFileAllocOptions(
+        std.testing.io,
+        path,
+        gpa,
+        .limited(8 << 20),
+        .of(u8),
+        0,
+    );
+}
+
+/// The transaction's loader as a test spells it: `doc.fromSource` with no
+/// resolver, behind the vtable `transaction.Loader` takes — so what the
+/// engine plans over, and what it reopens after a step, is the document
+/// this part's own tests always load.
+///
+/// The schema is the opener's, loaded once and borrowed by every load.
+/// Each load returns a `doc.Result` the TRANSACTION frees (`run`'s
+/// contract): allocated from the `gpa` the call came with, like everything
+/// in it, so a failing-allocator sweep covers the whole load.
+pub const Opener = struct {
+    schema: Schema,
+
+    pub fn init(gpa: std.mem.Allocator) !Opener {
+        return .{ .schema = try Schema.load(gpa) };
+    }
+
+    pub fn deinit(self: *Opener) void {
+        self.schema.deinit();
+        self.* = undefined;
+    }
+
+    /// The vtable to hand `transaction.run`.
+    pub fn loader(self: *const Opener) transaction.Loader {
+        return .{ .ctx = self, .load = load };
+    }
+
+    /// One load: the document, its map and its report, owned by the caller
+    /// — released with `release`, which is what the transaction does with
+    /// what it opens.
+    pub fn open(self: *const Opener, gpa: std.mem.Allocator, source: [:0]const u8) !*doc.Result {
+        return load(self, gpa, source);
+    }
+
+    /// Let go of what `open` answered.
+    pub fn release(gpa: std.mem.Allocator, opened: *doc.Result) void {
+        opened.deinit();
+        gpa.destroy(opened);
+    }
+
+    fn load(
+        ctx: *const anyopaque,
+        gpa: std.mem.Allocator,
+        source: [:0]const u8,
+    ) error{OutOfMemory}!*doc.Result {
+        const self: *const Opener = @ptrCast(@alignCast(ctx));
+        const result = try gpa.create(doc.Result);
+        errdefer gpa.destroy(result);
+        result.* = try doc.fromSource(gpa, &self.schema, source, null);
+        return result;
+    }
+};
+
+/// A loader that opens as `Opener` does and then says ONE extra thing
+/// about ONE text — the reopen rule asked deterministically: the document
+/// a step produces is made to carry an error, or a warning, without
+/// having to engineer a document that loads that way. It also counts its
+/// loads, which is how a test proves nothing was planned at all.
+pub const Scripted = struct {
+    opener: *const Opener,
+    /// How many documents were opened through this loader.
+    loads: usize = 0,
+    /// What joins the report of the load whose text is exactly `of`.
+    fault: ?struct {
+        of: []const u8,
+        code: Diag.Code,
+        severity: Diag.Severity,
+        message: []const u8,
+    } = null,
+
+    /// The vtable to hand `transaction.run`. `self` must outlive the call.
+    pub fn loader(self: *Scripted) transaction.Loader {
+        return .{ .ctx = self, .load = load };
+    }
+
+    fn load(
+        ctx: *const anyopaque,
+        gpa: std.mem.Allocator,
+        source: [:0]const u8,
+    ) error{OutOfMemory}!*doc.Result {
+        const self: *Scripted = @constCast(@ptrCast(@alignCast(ctx)));
+        self.loads += 1;
+        const result = try self.opener.open(gpa, source);
+        const fault = self.fault orelse return result;
+        if (!std.mem.eql(u8, fault.of, source)) return result;
+        result.diags.add(fault.code, fault.severity, .{ .start = 0, .end = 0 }, "{s}", .{
+            fault.message,
+        }) catch |err| {
+            result.deinit();
+            gpa.destroy(result);
+            return err;
+        };
+        return result;
     }
 };
 
@@ -457,5 +575,128 @@ pub const bound_it_shared: [:0]const u8 =
     \\    (row 0 (ev 1 "C-5" :ins 1))))
     \\
     \\(lane :name lead :kind notes :from mod :channel 1)
+    \\
+;
+
+/// A document written against landmarks: the shapes the relation-aware
+/// edits are asked about. Three sections, one per closing a section can
+/// have (`:dur`, a literal `:until`, a relational `:until`); a cue with an
+/// `:id`; a lane whose keyframes sit on a literal, a start, an end and a
+/// cue; and a phrase convened by a placement that opens on a landmark. The
+/// comments lead the keyframes an edit has to keep where they are.
+pub const tied: [:0]const u8 =
+    \\(timeline :title "tied" :length 8bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\
+    \\(section :name verse :at 0b :dur 4b)
+    \\(section :name lift :at 4b :until 8b)
+    \\(section :name tag :at 6b :until (end lift -1b))
+    \\
+    \\(cue :id hit :name "Hit" :at (start lift 1b))
+    \\
+    \\(lane :name glow :kind curve
+    \\  ; the settle
+    \\  (keyframe :at 0b :value 0 :ease hold)
+    \\  ; the lift
+    \\  (keyframe :at (start lift) :value 1)
+    \\  (keyframe :at (at-cue hit 8t) :value 3)
+    \\  (keyframe :at (end lift -0.5q) :value 2))
+    \\
+    \\(phrase :name riff :length 1bar
+    \\  (lane :name lead :kind notes
+    \\    (note :at 0b :dur 1b :key 60)))
+    \\
+    \\(place :phrase riff :at (start lift) :repeat 2
+    \\  (bind :lane lead :target riffNotes))
+    \\
+;
+
+/// A landmark one beat before a meter change, with a keyframe on either
+/// side of it: a beat OFFSET may not leave the meter segment its anchor
+/// sits in, so a move that carries one across is the loader's
+/// `offset_unsupported` — whether the plan moves the keyframe or the
+/// landmark. `[3 4]` for the first bar, so bar 1 opens at 3b.
+pub const meters: [:0]const u8 =
+    \\(timeline :title "meters" :length 4bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [3 4])
+    \\(meter-point :at 1bar :sig [4 4])
+    \\
+    \\(section :name a :at 2b :dur 1b)
+    \\
+    \\(lane :name glow :kind curve
+    \\  (keyframe :at (start a -0.5b) :value 0)
+    \\  (keyframe :at (start a 0.5b) :value 1))
+    \\
+;
+
+/// A landmark two ticks under the grid ceiling: the shape that asks where
+/// a relation lands when there is no room left for it. `(start far 1t)`
+/// sits one tick under it, so two more are past it.
+pub const far: [:0]const u8 =
+    \\(timeline :title "far" :length 4bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\
+    \\(section :name far :at 9007199254740990t :dur 1t)
+    \\
+    \\(lane :name glow :kind curve
+    \\  (keyframe :at (start far) :value 0)
+    \\  (keyframe :at (start far 1t) :value 1))
+    \\
+;
+
+/// A lane the printer did not write, with the child that has to move on a
+/// landmark: the remove-and-insert branch of a move, carrying a relation.
+pub const relocated: [:0]const u8 =
+    \\(timeline :title "crossing" :length 4bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\
+    \\(section :name a :at 0b :dur 2b)
+    \\
+    \\(lane :name mix :kind curve
+    \\  ; on the landmark
+    \\  (keyframe :at (start a 1b) :value 1)
+    \\  (keyframe :at 0.5b :value 0))
+    \\
+;
+
+/// A document whose names are referenced the way the Tide proposal's are,
+/// in the smallest shape: a phrase lane only a `(bind …)` reaches, a
+/// target a declared lane AND a bind both write, and the phrase the
+/// placement places. The three `rename` kinds whose references live in a
+/// `(place …)`.
+pub const binds: [:0]const u8 =
+    \\(timeline :title "binds" :length 2bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\
+    \\(phrase :name hit :length 1bar
+    \\  (lane :name tick :kind events (event :at 0b)))
+    \\
+    \\(place :phrase hit :at 0b
+    \\  (bind :lane tick :target knock :output packet :idle [0 -1 0 -1]))
+    \\
+    \\(lane :name idle :kind curve :target knock
+    \\  (keyframe :at 0b :value -1 :ease hold))
+    \\
+;
+
+/// Two sections where the first closes on the second, and a keyframe
+/// written against the second: the shape that tells a landmark nothing
+/// names from one two forms do, and a removal that takes a reference with
+/// it from one that leaves it behind.
+pub const chained: [:0]const u8 =
+    \\(timeline :title "chained" :length 4bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\
+    \\(section :name a :at 0b :until (start b))
+    \\(section :name b :at 2b :dur 2b)
+    \\
+    \\(lane :name glow :kind curve
+    \\  (keyframe :at (start b) :value 1))
     \\
 ;

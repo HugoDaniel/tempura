@@ -1,0 +1,19 @@
+; Every way an origin is refused at load, each at its own form: `(since)`
+; and a `progress` with no `:outside` are origin_invalid; a name nothing
+; declares is reference_dangling; a window that closes where it opens is
+; origin_span. The last lane is sound and lands, so the golden shows both
+; what was dropped and what survived. The broken lanes keep their `:expr`
+; text, so the exporter skips them rather than emit a form pacer refuses.
+(timeline :title "Origin errors" :length 16b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0q :sig [4 4])
+
+(section :name close :at 16b :dur 8b)
+
+(lane :name a :kind formula :target a :expr (since))
+(lane :name b :kind formula :target b :expr (progress (start close)))
+(lane :name c :kind formula :target c :expr (since (start nowhere)))
+(lane :name d :kind formula :target d
+  :expr (progress (start close) (start close) :outside clamp))
+(lane :name e :kind formula :target e :expr (since (start close)))

@@ -1,0 +1,13 @@
+; The Tide repeat-2 document, a SYMLINK to the plan's own: the cut stays
+; at 24b and the phrase plays twice, so the launch at 31b is the LAST one
+; and its age keeps running from there. The probes pin 23b (the pickup),
+; 24b (the cut), 31b (the second launch), 32b, 39b (the beat before the
+; acceptance's 40b) and 40b itself, where the brief requires age 9 and
+; recall 1.
+(export-score)
+(at :tick 1060899840)
+(at :tick 1107025920)
+(at :tick 1429908480)
+(at :tick 1476034560)
+(at :tick 1798917120)
+(at :tick 1845043200)

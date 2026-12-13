@@ -1,0 +1,11 @@
+; A phrase whose NOTES lane a (place …) convenes: a .mid renders it as a
+; native notes lane, on a track named for the bind.
+(timeline :title "Place notes" :length 8b :end hold)
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+(phrase :name jump :length 4b
+  (lane :name hit :kind notes
+    (note :at 0b :dur 0.5b :key 60 :vel 100)
+    (note :at 2b :dur 0.5b :key 62 :vel 90)))
+(place :phrase jump :at 0b :repeat 2
+  (bind :lane hit :target hitNotes))

@@ -1,0 +1,18 @@
+; `resize` moves the END and leaves the start: each section to six beats,
+; each in the key it was closed with.
+;
+; 1. `:dur 4b` to `6q` — a duration measured from the section's own `:at`,
+;    spelled by the printer's duration rule.
+(plan resize :args (a :sel (s :kinds [section] :range [0 1]) :dur 276756480))
+
+; 2. `:until 8b` to `:until 10q`: the new end as a POSITION, and no `:dur`
+;    written beside it.
+(plan resize :args (a :sel (s :kinds [section] :range [184504320 184504321]) :dur 276756480))
+
+; 3. `:until (end plain 4b)` to `(end plain 8b)`: the section's end lands
+;    at 12b, eight beats past the landmark it is glued to.
+(plan resize :args (a :sel (s :kinds [section] :range [276756480 276756481]) :dur 276756480))
+
+; …and a retime of `fixed` to 9b, past its own literal end: refused with
+; the loader's `bounds_reversed` at the `:until` token.
+(plan retime :args (a :sel (s :kinds [section] :range [184504320 184504321]) :to 415146720))

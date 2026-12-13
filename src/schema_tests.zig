@@ -157,7 +157,7 @@ test "tempura: (meter-point …) takes a two-component signature" {
     try expectCode(&schema, "(meter-point :at 0bar :sig [0 4])", .number_below_min);
 }
 
-test "tempura: (section …) is a window and (cue …) is a point" {
+test "tempura: (section …) is a window closed exactly one way and (cue …) is a point" {
     var schema = try Schema.load(t_.allocator);
     defer schema.deinit();
 
@@ -169,6 +169,195 @@ test "tempura: (section …) is a window and (cue …) is a point" {
     try expectCode(&schema, "(cue :name \"bar 41\" :at 40bar :dur 4bar)", .unknown_key);
     // A cue's name is prose, not an identifier.
     try expectCode(&schema, "(cue :name bar-41 :at 40bar)", .wrong_underlying);
+
+    // A window is closed by its LENGTH (`:dur`) or by its END (`:until`),
+    // and by exactly one of them — the `tempo-point` precedent.
+    try expectClean(&schema, "(section :name intro :at 0bar :until 16bar)");
+    try expectCode(&schema, "(section :name intro :at 0bar)", .required_one_of_missing);
+    try expectCode(
+        &schema,
+        "(section :name intro :at 0bar :dur 16bar :until 32bar)",
+        .mutually_exclusive_keys_present,
+    );
+
+    // A cue carries an OPTIONAL `:id` — what an `(at-cue …)` names —
+    // beside the `:name` it always had. The id is a symbol, not prose.
+    try expectClean(&schema, "(cue :id accent :name \"bar 41\" :at 40bar)");
+    try expectCode(&schema, "(cue :id \"accent\" :name \"bar 41\" :at 40bar)", .wrong_underlying);
+    try expectCode(&schema, "(cue :id accent :at 40bar)", .missing_required_key);
+}
+
+test "tempura: a position slot takes a literal or a relation — (start …), (end …), (at-cue …)" {
+    // Tide slice 1. Every relation spelling in ONE document, with the
+    // FORWARD references a real arrangement writes: the lanes come before
+    // the sections and the cue they name, and `wide` closes where `close`
+    // opens. The schema's whole part in this is the shape — the union, the
+    // three heads, the signed offset, the cross-refs — and a document that
+    // gets it right says nothing at all.
+    var schema = try Schema.load(t_.allocator);
+    defer schema.deinit();
+
+    try expectClean(&schema,
+        \\(timeline :title "Tide" :length 52b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(lane :name shot :kind curve :target stageLook
+        \\  (keyframe :at 0b :value 0 :ease hold)
+        \\  (keyframe :at (start chorus) :value 1 :ease hold))
+        \\(lane :name zoom :kind curve :target zoom
+        \\  (keyframe :at (start close) :value 1)
+        \\  (keyframe :at (end close -1b) :value 2.8 :ease in-out-sine))
+        \\(lane :name hit :kind curve :target hit
+        \\  (keyframe :at (at-cue accent 0.25b) :value 1))
+        \\(cue :id accent :name "Drum accent" :at 24b)
+        \\(section :name wide :at 0b :until (start close))
+        \\(section :name close :at 16b :until (start chorus))
+        \\(section :name chorus :at 24b :until 52b)
+        \\(section :name rest :at (end chorus -4b) :dur 4b)
+    );
+
+    // The offset is SIGNED and may be omitted; `q` and `t` are offsets too.
+    try expectClean(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (end a))
+        \\(cue :id m :name "m" :at (end a -0.5q))
+        \\(cue :id n :name "n" :at (start a 92252160t))
+    );
+
+    // …and it is a position all the same: a unit is never guessed, and
+    // the unit is one of the six.
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (end a 1))
+    , .unit_required);
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (end a 1ms))
+    , .unit_not_allowed);
+
+    // The two heads name two different registries: a section's `:name` and
+    // a cue's `:id`. The wrong one for the head is SJON's `not_cross_ref`.
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (start k))
+    , .not_cross_ref);
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (at-cue a))
+    , .not_cross_ref);
+
+    // A value that is neither a number with a unit nor one of the three
+    // heads: the union's own complaint, since no arm's shape is reached.
+    try expectCode(&schema,
+        \\(section :name a :at close :dur 4bar)
+    , .union_no_branch_matched);
+    try expectCode(&schema,
+        \\(section :name a :at [4 4] :dur 4bar)
+    , .union_no_branch_matched);
+    // A form, but not a relation: `since` is slice 2's and no form today,
+    // so it is unknown. (A known head outside the three would be the
+    // head-set's `not_head_member`; the vocabulary declares none, and the
+    // three it does declare are one `relation` — `(at-cue k)` places a
+    // section's :at on a cue as lawfully as `(start a)` does.)
+    try expectCode(&schema,
+        \\(section :name a :at (since 0b) :dur 4bar)
+    , .unknown_form);
+
+    // The keys that stay LITERAL. The header's length and every LENGTH
+    // (`:dur`, `:offset`, a phrase's `:length`) are typed `position-literal`
+    // alone: a relation can never reach the piece's length, which is what
+    // the map every relation resolves against is built at.
+    try expectCode(&schema, "(timeline :length (start a))", .wrong_underlying);
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur (end a))
+    , .wrong_underlying);
+    try expectCode(&schema,
+        \\(phrase :name p :length (start a) (lane :name l :kind notes))
+    , .wrong_underlying);
+
+    // A tempo or meter point is never placed by a relation: the conductor
+    // is what relations resolve against, and `grid-position` is untouched
+    // — a plain number kind, so a form is simply the wrong shape.
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(tempo-point :at (start a) :qpm 120)
+    , .wrong_underlying);
+
+    // The three relation forms are VALUES: they exist so a keyed form can
+    // resolve its body (a keyed value looks at GLOBAL forms only), and at
+    // a document's top level they are refused by tempura (`relation_invalid`),
+    // never passed through as a pacer root. The schema cannot say that —
+    // a form does not know where it was written.
+}
+
+test "tempura: a relation's arity is a host check — the schema types each argument alone" {
+    // What `:positional section-arg` CANNOT carry: a count and an order.
+    // It is one policy for every positional child, so every malformed
+    // relation below is schema-CLEAN and each is tempura's own
+    // `relation_invalid` with the relation's span (`doc/fromSjon.zig`).
+    // Pinned here so the split stays visible: if a later SJON can say
+    // "one name, then at most one offset", this is the test that moves.
+    var schema = try Schema.load(t_.allocator);
+    defer schema.deinit();
+
+    try expectClean(&schema, "(cue :id k :name \"k\" :at (start))");
+    try expectClean(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(section :name b :at 8bar :dur 4bar)
+        \\(cue :id k :name "k" :at (start -1b))
+        \\(cue :id m :name "m" :at (start a b))
+        \\(cue :id n :name "n" :at (end a 1b 2b))
+        \\(cue :id o :name "o" :at (start 1b a))
+    );
+    // What the schema DOES say about an argument: a landmark that names
+    // nothing is the cross-ref's `not_cross_ref` on that token, an offset
+    // without a unit is `unit_required`, and an argument that is neither
+    // is the union's own complaint.
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (start a 1))
+    , .unit_required);
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (start a "b"))
+    , .union_no_branch_matched);
+    // A keyword on a relation is refused: a relation is its arguments.
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (start a :offset 1b))
+    , .unknown_key);
+}
+
+test "tempura: a dangling landmark and a duplicate id are the cross-ref's own complaints" {
+    // The manifest owns these two, exactly as it owns a `:from` that names
+    // no anchor: tempura raises nothing beside them. Their ride across to
+    // `sjon_diagnostic` is `doc/fromSjon.zig`'s to pin.
+    var schema = try Schema.load(t_.allocator);
+    defer schema.deinit();
+
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(cue :id k :name "k" :at (start nowhere))
+    , .not_cross_ref);
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :until (at-cue nobody))
+    , .not_cross_ref);
+
+    // Two cues of one `:id` — and two sections of one `:name`, which is
+    // what keeps a section's name unique now that a relation can hold it.
+    // The DISPLAY name is prose and may repeat: the third cue is clean.
+    try expectCode(&schema,
+        \\(cue :id k :name "first" :at 0bar)
+        \\(cue :id k :name "again" :at 1bar)
+    , .duplicate_cross_ref_target);
+    try expectCode(&schema,
+        \\(section :name a :at 0bar :dur 4bar)
+        \\(section :name a :at 8bar :dur 4bar)
+    , .duplicate_cross_ref_target);
+    try expectClean(&schema,
+        \\(cue :id k :name "the lift" :at 0bar)
+        \\(cue :id m :name "the lift" :at 4bar)
+    );
 }
 
 test "tempura: (lane …) names a kind, and the kind is closed" {
@@ -205,6 +394,92 @@ test "tempura: (phrase …) holds lanes and nothing else" {
     // …and a phrase with no lane at all is an empty phrase (the head's
     // `:min 1` count).
     try expectCode(&schema, "(phrase :name fill :length 1bar)", .positional_missing);
+}
+
+// ---------------------------------------------------------------------
+// Point events, and the one shared placement
+// ---------------------------------------------------------------------
+
+test "tempura: (lane … :kind events) holds (event …) children with :at alone" {
+    var schema = try Schema.load(t_.allocator);
+    defer schema.deinit();
+
+    try expectClean(&schema, "(lane :name launch :kind events (event :at 0b))");
+    try expectClean(&schema,
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events
+        \\    (event :at 0b)
+        \\    (event :at 4b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    );
+
+    // An event is a position and nothing else: pitch, velocity and
+    // duration are not keys of it, so the vocabulary refuses each.
+    try expectCode(
+        &schema,
+        "(lane :name launch :kind events (event :at 0b :key 60))",
+        .unknown_key,
+    );
+    try expectCode(
+        &schema,
+        "(lane :name launch :kind events (event :at 0b :vel 100))",
+        .unknown_key,
+    );
+    try expectCode(
+        &schema,
+        "(lane :name launch :kind events (event :at 0b :dur 1b))",
+        .unknown_key,
+    );
+    // …and `event` exists nowhere but inside a lane.
+    try expectCode(&schema, "(event :at 0b)", .unknown_form);
+}
+
+test "tempura: (place …) binds phrase lanes to targets, once each at least" {
+    var schema = try Schema.load(t_.allocator);
+    defer schema.deinit();
+
+    const preamble =
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b))
+        \\  (lane :name return-home :kind curve (keyframe :at 0b :value 0)))
+    ;
+    try expectClean(&schema, preamble ++
+        \\(place :phrase jump :at (start chorus -1b) :repeat 3
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+        \\  (bind :lane return-home :target recall))
+        \\(section :name chorus :at 24b :dur 8b)
+    );
+    // The `:repeat` default is 1, and an omitted `:output`/`:idle` are
+    // legal here: whether a bind NEEDS them is a host check (an events
+    // lane does, a curve lane must not have them).
+    try expectClean(&schema, preamble ++
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane return-home :target recall))
+    );
+
+    // A placement binds at least one lane (the `phrase-section` pattern).
+    try expectCode(&schema, preamble ++ "(place :phrase jump :at 0b)", .positional_missing);
+    // `:phrase` names a declared phrase; `:at` is a position; `:repeat`
+    // is a count.
+    try expectCode(&schema, preamble ++
+        "(place :phrase chorus :at 0b (bind :lane launch :target x))", .not_cross_ref);
+    try expectCode(&schema, preamble ++
+        "(place :phrase jump :at 2 (bind :lane launch :target x))", .unit_required);
+    try expectCode(&schema, preamble ++
+        "(place :phrase jump :at 0b :repeat 0 (bind :lane launch :target x))", .number_below_min);
+    // A backend this build does not know is no output.
+    try expectCode(&schema, preamble ++
+        "(place :phrase jump :at 0b (bind :lane launch :target x :output foo))", .not_member);
+    // `:idle` is a keyframe value: a scalar or a 1-4 component vector.
+    try expectCode(&schema, preamble ++
+        "(place :phrase jump :at 0b (bind :lane launch :target x :idle [0 1 2 3 4]))",
+        .vector_too_long);
+    // A bind is slot-local to a place.
+    try expectCode(&schema, "(bind :lane launch :target x)", .unknown_form);
+    // …and a place's children are binds.
+    try expectCode(&schema, preamble ++
+        "(place :phrase jump :at 0b (cue :name \"x\" :at 0b))", .not_head_member);
 }
 
 // ---------------------------------------------------------------------
@@ -1128,8 +1403,9 @@ test "tempura: the four composed manifests share no head" {
             }
         }
     }
-    // tempura's eight, midi's two, it's fourteen, pacer's twelve.
-    try t_.expectEqual(@as(usize, 36), seen);
+    // tempura's twelve (eight heads, `place`, and the three relation
+    // forms), midi's two, it's fourteen, pacer's twelve.
+    try t_.expectEqual(@as(usize, 40), seen);
 }
 
 test "tempura: every form, key, kind and member carries the prose the docs page renders" {

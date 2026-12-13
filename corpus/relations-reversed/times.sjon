@@ -1,0 +1,3 @@
+; One at :tick 0: the load's report is the whole point, and it is in the
+; echo the golden opens with.
+(at :tick 0)

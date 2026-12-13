@@ -1359,6 +1359,36 @@ fn fuzzFromSource(schema: *const Schema, smith: *Smith) anyerror!void {
     _ = try checkFromSource(schema, buf[0..len :0]);
 }
 
+/// Two hundred sections in a chain, each opening one beat before the one
+/// declared AFTER it: a work-list's worst case, settled backwards from the
+/// last form in the document. `s199` sits at `400b`.
+const relation_chain_doc = relation_preamble ++ blk: {
+        @setEvalBranchQuota(400_000);
+        var text: []const u8 = "";
+        for (0..199) |i| {
+            text = text ++ std.fmt.comptimePrint(
+                "(section :name s{d} :at (start s{d} -1b) :dur 1b)\n",
+                .{ i, i + 1 },
+            );
+        }
+        break :blk text ++ "(section :name s199 :at 400b :dur 1b)\n";
+    };
+
+/// What every relation seed below is built on: a header, and the tempo
+/// and meter points a document with no conductor owes.
+const relation_preamble =
+    "(timeline)\n(tempo-point :at 0q :qpm 120)\n(meter-point :at 0bar :sig [4 4])\n";
+
+/// Landmarks that wait on each other in a circle, a cue that hangs off
+/// the circle, and a relation naming a landmark no form declares: four
+/// cycles, two unresolved, and nothing left in the document.
+const relation_cycle_doc = relation_preamble ++
+    "(section :name x :at 0b :until (start y))\n(section :name y :at (end x) :dur 1b)\n" ++
+    "(cue :name \"a\" :id a :at (at-cue b))\n(cue :name \"b\" :id b :at (at-cue a))\n" ++
+    "(cue :name \"c\" :at (at-cue a))\n" ++
+    "(lane :name g :kind curve (keyframe :at (end x) :value 1)" ++
+    " (keyframe :at (start nowhere) :value 2))\n";
+
 /// The known-bad document texts, kept beside the harness: each one
 /// panicked somewhere before the final review's I1 was fixed, or is one
 /// token away from a shape that did.
@@ -1419,7 +1449,122 @@ const bad_documents = [_][:0]const u8{
         " (note-on :at 0 :ch 1 :key 36 :vel 100) (set-tempo :at 300000000 :us 400000)" ++
         " (note-off :at 300000001 :ch 1 :key 36 :vel 0) (end-of-track :at 300000001))\n" ++
         "(lane :name k :kind notes :from s :track 1 :ch 1)\n",
+    // Relations. The circle above; a chain two hundred long.
+    relation_cycle_doc,
+    relation_chain_doc,
+    // Offsets at the ends of what a number can say and in the units this
+    // build refuses; a section that names ITSELF, on either edge; a
+    // `:until` that closes before the section opens.
+    relation_preamble ++
+        "(section :name a :at 4b :dur 8b)\n(section :name s :at (start s) :dur 1b)\n" ++
+        "(section :name t :at 0b :until (end t))\n" ++
+        "(section :name u :at 0b :until (start u 1bar))\n" ++
+        "(section :name v :at 8b :until (start a))\n" ++
+        "(lane :name g :kind curve (keyframe :at (start a 1e999b) :value 0)" ++
+        " (keyframe :at (start a 1e30q) :value 1) (keyframe :at (start a 1.5t) :value 2)" ++
+        " (keyframe :at (end a -99b) :value 3) (keyframe :at (end a 1f) :value 4)" ++
+        " (keyframe :at (start a 1s) :value 5))\n",
+    // A relation that is not one: the arity, a keyword inside it, a head
+    // that is no relation's, a relation at the document root and one
+    // inside a phrase; an `:id` that is no symbol, a section `:name` that
+    // is no symbol either, a name two sections declare, and an `:id` two
+    // cues do.
+    relation_preamble ++
+        "(section :name a :at 4b :dur 8b)\n(section :name b :at (start) :dur 1b)\n" ++
+        "(section :name c :at (start a 1b 2b) :dur 1b)\n" ++
+        "(section :name d :at (start a :o 1b) :dur 1b)\n" ++
+        "(section :name e :at (since a) :dur 1b)\n(section :name f :at 1b :until (end))\n" ++
+        "(section :name a :at 8b :dur 1b)\n(section :name \"z\" :at 9b :dur 1b)\n" ++
+        "(cue :name \"k\" :id \"\" :at 1b)\n(cue :name \"l\" :at (at-cue \"\"))\n" ++
+        "(cue :name \"m\" :id k :at 1b)\n(cue :name \"n\" :id k :at (at-cue k))\n" ++
+        "(start a)\n(end a -1b)\n(at-cue k)\n" ++
+        "(phrase :name p :length 1bar (lane :name q :kind curve" ++
+        " (keyframe :at (start a) :value 1)))\n",
+    // Origins: a since, a compound expression, both progress rules and a
+    // cue-named landmark — the shapes the loader lands and the exporter
+    // lowers.
+    origin_doc,
+    // Every way an origin is refused: the shapes, a dangling name, a
+    // window that closes where it opens, and one inside a phrase.
+    origin_error_doc,
+    // A meter whose beat changes length: every origin is
+    // `origin_unsupported` at export, and the score still loads.
+    origin_meter_doc,
+    // Tide slice 3: a phrase's events lane convened by a placement, and
+    // the children/bind shapes a load refuses.
+    place_doc,
+    place_error_doc,
 };
+
+/// A document whose four formula lanes name landmarks instead of
+/// expressions: since, compound, and `progress` both ways.
+const origin_doc = relation_preamble ++
+    "(section :name close :at 16b :dur 8b)\n" ++
+    "(cue :name \"a\" :id a :at 24b)\n" ++
+    "(lane :name f :kind formula :target f :expr (since (at-cue a)))\n" ++
+    "(lane :name g :kind formula :target g :expr (+ 1 (since (start close))))\n" ++
+    "(lane :name h :kind formula :target h" ++
+    " :expr (progress (start close) (end close) :outside clamp))\n" ++
+    "(lane :name i :kind formula :target i" ++
+    " :expr (progress (start close) (end close) :outside extend))\n";
+
+/// Every shape a load refuses: `origin_invalid`, `reference_dangling`,
+/// `origin_span`, and the phrase's `relation_invalid`.
+const origin_error_doc = relation_preamble ++
+    "(section :name close :at 16b :dur 8b)\n" ++
+    "(lane :name a :kind formula :expr (since))\n" ++
+    "(lane :name b :kind formula :expr (progress (start close)))\n" ++
+    "(lane :name c :kind formula :expr (since (start nowhere)))\n" ++
+    "(lane :name d :kind formula" ++
+    " :expr (progress (start close) (start close) :outside clamp))\n" ++
+    "(phrase :name p :length 1bar (lane :name q :kind formula" ++
+    " :expr (since (start close))))\n";
+
+/// `[4 4]` to `[7 8]`: the beat changes length, so the export refuses
+/// every origin with `origin_unsupported` and skips its lane.
+const origin_meter_doc = "(timeline)\n(tempo-point :at 0q :qpm 120)\n" ++
+    "(meter-point :at 0bar :sig [4 4])\n(meter-point :at 1bar :sig [7 8])\n" ++
+    "(section :name close :at 4b :dur 1b)\n" ++
+    "(lane :name f :kind formula :target f :expr (since (start close)))\n";
+
+/// A phrase with a point event, a curve and a notes lane, convened by one
+/// placement: the event lane writes the packet target AND the scalar age
+/// target, the curve binds to recall, and the notes bind renders as a
+/// native track. A root lane follows the placement, so a `lane_offset`
+/// between two lane roots is part of the seed.
+const place_doc = relation_preamble ++
+    "(section :name chorus :at 24b :dur 8b)\n" ++
+    "(phrase :name jump :length 8b\n" ++
+    "  (lane :name launch :kind events (event :at 0b) (event :at 4b))\n" ++
+    "  (lane :name return-home :kind curve (keyframe :at 0b :value 0))\n" ++
+    "  (lane :name hit :kind notes (note :at 0b :dur 1b :key 60 :vel 100)))\n" ++
+    "(lane :name shot :kind curve (keyframe :at 0b :value 0))\n" ++
+    "(place :phrase jump :at (start chorus -1b) :repeat 3\n" ++
+    "  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])\n" ++
+    "  (bind :lane launch :target jumpAge :output age :idle -1)\n" ++
+    "  (bind :lane return-home :target recall)\n" ++
+    "  (bind :lane hit :target hitNotes))\n" ++
+    "(lane :name rest :kind curve (keyframe :at 0b :value 0))\n";
+
+/// Every placement shape a load refuses: an events lane at the root, a
+/// note in an events lane, an event in a notes lane, a bind naming no
+/// lane, a phrase lane nothing binds, a computed lane bound, and two
+/// writers fighting over one target.
+const place_error_doc = relation_preamble ++
+    "(lane :name root :kind events (event :at 0b))\n" ++
+    "(lane :name flash :kind notes (event :at 0b))\n" ++
+    "(phrase :name jump :length 1bar\n" ++
+    "  (lane :name launch :kind events (note :at 0q :dur 1q :key 36))\n" ++
+    "  (lane :name f :kind formula :expr (sin beat))\n" ++
+    "  (lane :name unused :kind curve (keyframe :at 0b :value 0)))\n" ++
+    "(place :phrase jump :at 0b\n" ++
+    "  (bind :lane ghost :target jumpPacket :output packet :idle [0 -1 0 -1])\n" ++
+    "  (bind :lane launch :target jumpPacket :output age :idle [0 -1])\n" ++
+    "  (bind :lane f :target fade))\n" ++
+    "(place :phrase jump :at 8b\n" ++
+    "  (bind :lane ghost :target jumpPacket :output packet :idle [0 -1 0 -1])\n" ++
+    "  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])\n" ++
+    "  (bind :lane f :target fade))\n";
 
 /// The corpus's own documents, by name — the seeds that are real
 /// documents rather than corners.
@@ -1438,6 +1583,11 @@ const corpus_documents = [_][]const u8{
     "edit-bound-it-cell",
     "edit-bound-smf-pair",
     "printer-rule",
+    "place-tide",
+    "place-age-tide",
+    "place-empty",
+    "place-collision",
+    "place-notes-mid",
 };
 
 /// Read each of `corpus_documents` into `out`, NUL-terminated. Caller
@@ -1482,8 +1632,62 @@ test "fuzz doc.fromSource bites: :size 1e30 saturates, a conducted placeholder s
     try testing.expect(doc_part.conductedPlaceholder(&conducted.doc));
     try testing.expect(conducted.diags.count(.anchor_unavailable) > 0);
 
-    // Every other known-bad text runs through the harness too, so the
-    // whole list is exercised on a plain `zig build fuzz`.
+    // A relation that does not resolve is a diagnostic and never a panic:
+    // the circle is said once per relation on it, and what hangs off it
+    // once more — and nothing on it is left in the document.
+    var circular = try doc_part.fromSource(gpa, &schema, relation_cycle_doc, null);
+    defer circular.deinit();
+    try testing.expectEqual(@as(usize, 4), circular.diags.count(.reference_cycle));
+    try testing.expectEqual(@as(usize, 2), circular.diags.count(.reference_unresolved));
+    try testing.expectEqual(@as(usize, 0), circular.doc.sections.len);
+    try testing.expectEqual(@as(usize, 0), circular.doc.cues.len);
+    try testing.expectEqual(@as(usize, 0), circular.doc.lanes[0].keyframes.len);
+
+    // …and the chain of two hundred settles backwards from the last form,
+    // every section on its own tick.
+    var chained = try doc_part.fromSource(gpa, &schema, relation_chain_doc, null);
+    defer chained.deinit();
+    try testing.expectEqual(@as(usize, 0), chained.diags.items().len);
+    try testing.expectEqual(@as(usize, 200), chained.doc.sections.len);
+    for (chained.doc.sections, 0..) |section, i| {
+        const beats: i64 = @intCast(400 + i - 199);
+        try testing.expectEqual(beats * time.Grid.TPQ, section.at);
+    }
+
+    // Origins: the documented lanes land one each, the refused shapes say
+    // their own codes, and a meter whose beat changes length refuses the
+    // EXPORT's lowering without refusing the load.
+    var with_origins = try doc_part.fromSource(gpa, &schema, origin_doc, null);
+    defer with_origins.deinit();
+    try testing.expectEqual(@as(usize, 0), with_origins.diags.items().len);
+    try testing.expectEqual(@as(usize, 4), with_origins.doc.lanes.len);
+    for (with_origins.doc.lanes) |lane| {
+        try testing.expectEqual(@as(usize, 1), lane.origins.len);
+    }
+
+    var refused_origins = try doc_part.fromSource(gpa, &schema, origin_error_doc, null);
+    defer refused_origins.deinit();
+    try testing.expectEqual(@as(usize, 2), refused_origins.diags.count(.origin_invalid));
+    try testing.expectEqual(@as(usize, 1), refused_origins.diags.count(.reference_dangling));
+    try testing.expectEqual(@as(usize, 1), refused_origins.diags.count(.origin_span));
+    try testing.expectEqual(@as(usize, 1), refused_origins.diags.count(.relation_invalid));
+
+    var beat_changed = try doc_part.fromSource(gpa, &schema, origin_meter_doc, null);
+    defer beat_changed.deinit();
+    var changed_derived = try time.derive.derive(gpa, &beat_changed.doc);
+    defer changed_derived.deinit();
+    var changed_score = try exporter.exportScore(
+        gpa,
+        &beat_changed.doc,
+        &changed_derived,
+        &.{},
+        .{},
+    );
+    defer changed_score.deinit();
+    try testing.expectEqual(@as(usize, 1), changed_score.diags.count(.origin_unsupported));
+
+    // Every known-bad text runs through the harness too, so the whole
+    // list is exercised on a plain `zig build fuzz`.
     for (bad_documents) |text| _ = try checkFromSource(&schema, text);
 }
 
@@ -1639,6 +1843,10 @@ const bad_ops = [_][]const u8{
     ,
     \\{"op":"insert-tempo","at":184504320,"us":5000000000}
     ,
+    // A NUMBER where a landmark's NAME goes. `retarget`'s `"to"` is read
+    // as a name or not at all — never as a default nobody asked for.
+    \\{"op":"retarget","sel":{},"to":1e30}
+    ,
 };
 
 test "fuzz edit.Op.fromJson bites: every number of the review's table is refused" {
@@ -1693,6 +1901,16 @@ fn opNamed(comptime needle: []const u8) []const u8 {
     unreachable;
 }
 
+/// The texts every op fuzz starts from: the empty and the malformed ones,
+/// and the review's table.
+fn opSeeds(gpa: std.mem.Allocator, corpus: *std.ArrayList([]const u8)) !void {
+    try corpus.append(gpa, "");
+    try corpus.append(gpa, "{}");
+    try corpus.append(gpa, "[]");
+    try corpus.append(gpa, "not json");
+    for (bad_ops) |text| try corpus.append(gpa, text);
+}
+
 test "fuzz edit.Op.fromJson: arbitrary JSON-ish text is an operation or a refusal" {
     const gpa = testing.allocator;
     var fx = try edit_support.Fixture.init(gpa, edit_support.native);
@@ -1700,11 +1918,85 @@ test "fuzz edit.Op.fromJson: arbitrary JSON-ish text is an operation or a refusa
 
     var corpus: std.ArrayList([]const u8) = .empty;
     defer corpus.deinit(gpa);
-    try corpus.append(gpa, "");
-    try corpus.append(gpa, "{}");
-    try corpus.append(gpa, "[]");
-    try corpus.append(gpa, "not json");
-    for (bad_ops) |text| try corpus.append(gpa, text);
+    try opSeeds(gpa, &corpus);
+
+    const ctx: *const edit_support.Fixture = &fx;
+    try testing.fuzz(ctx, fuzzOpJson, .{ .corpus = corpus.items });
+}
+
+/// A length asked of placements alone: they have none of their own, so it
+/// is an empty range whatever number it carries.
+const place_dur =
+    \\{"op":"resize","sel":{"kinds":["place"]},"dur":1}
+;
+
+/// Operations only a document written against landmarks can answer: a
+/// placement as a target, a section with a closing, a landmark's own move,
+/// a relation re-pointed, a landmark's name followed through every
+/// reference to it and its declaration moved — and an action list through
+/// a keyword's value, the other door `tpr_apply` takes. The refusals stand
+/// beside what they refuse: a name another section holds, a cue a keyframe
+/// still names.
+const tied_ops = [_][]const u8{
+    \\{"op":"retime","sel":{"kinds":["place"]},"delta":1}
+    ,
+    \\{"op":"retime","sel":{"kinds":["place"],"range":[0,4],"to":0}
+    ,
+    \\{"op":"resize","sel":{"kinds":["place"]},"repeat":2}
+    ,
+    \\{"op":"remove","sel":{"kinds":["place"]}
+    ,
+    \\{"op":"retime","sel":{"kinds":["section","cue"]},"to":0}
+    ,
+    \\{"op":"resize","sel":{"kinds":["section"],"range":[0,4],"dur":1}
+    ,
+    \\{"op":"retime","sel":{"lanes":["glow"],"kinds":["keyframe"]},"delta":1}
+    ,
+    place_dur,
+    \\{"op":"retarget","sel":{"lanes":["glow"],"kinds":["keyframe"],"edge":"start"},"to":"verse"}
+    ,
+    \\{"op":"retarget","sel":{"lanes":["glow"],"kinds":["keyframe"],"edge":"end"},"to":"verse"}
+    ,
+    \\{"op":"retarget","sel":{"kinds":["section"]},"to":"nowhere"}
+    ,
+    // `lift` is named by `tag`'s closing, the cue's `:at`, the placement
+    // and two keyframes; `lift` behind `tag` is a forward reference.
+    \\{"op":"rename","what":"section","from":"lift","to":"leap"}
+    ,
+    \\{"op":"rename","what":"cue","from":"hit","to":"strike"}
+    ,
+    \\{"op":"rename","what":"section","from":"lift","to":"tag"}
+    ,
+    \\{"op":"reorder","what":"section","name":"lift","after":"tag"}
+    ,
+    \\{"op":"remove","sel":{"kinds":["cue"]}
+    ,
+    // `tag`'s closing (root 5): its landmark token, alone, under `:until`.
+    \\[{"op":"replace","root":5,"path":["until",0],"value":{"$sym":"verse"}}
+};
+
+test "fuzz edit.Op.fromJson: the same text over a document written against landmarks" {
+    const gpa = testing.allocator;
+    var fx = try edit_support.Fixture.init(gpa, edit_support.tied);
+    defer fx.deinit();
+
+    // The native fixture has no relation, no closing and no placement, so
+    // none of those paths is reachable from the fuzz above; over this one
+    // the same arbitrary text reaches an offset re-spelled, a closing kept
+    // and a `:repeat`. The claims do not change — an operation that came
+    // back plans, and applies unless it was refused.
+    var corpus: std.ArrayList([]const u8) = .empty;
+    defer corpus.deinit(gpa);
+    try opSeeds(gpa, &corpus);
+    for (tied_ops) |text| try corpus.append(gpa, text);
+
+    var sized = try edit.fromJson(gpa, place_dur);
+    defer sized.deinit();
+    try testing.expect(sized.op != null);
+    var planned = try edit.plan(gpa, fx.doc_(), &fx.tree, sized.op.?);
+    defer planned.deinit();
+    try testing.expectEqual(@as(usize, 0), planned.actions.len);
+    try testing.expect(planned.findDiag(.edit_range_empty) != null);
 
     const ctx: *const edit_support.Fixture = &fx;
     try testing.fuzz(ctx, fuzzOpJson, .{ .corpus = corpus.items });

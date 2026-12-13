@@ -1,0 +1,12 @@
+; `rename` of a cue by its `:id` — the landmark an `(at-cue …)` lands on —
+; and the origin that names it, on the design input (a SYMLINK to
+; `docs/plans/tide/proposed.sjon`, as `edit-retarget` reads it). The
+; display `:name` is prose: it stays.
+;
+; 1. `accent` onto `downbeat`: the `:id`, and `hit-time`'s `(at-cue …)`
+; inside its `:expr`.
+(plan rename :args (a :what cue :from accent :to downbeat))
+
+; …and a cue's `:id` another cue already holds is `edit_name_taken`, at
+; that cue's form.
+(plan rename :args (a :what cue :from accent :to call))

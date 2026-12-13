@@ -1,0 +1,18 @@
+; Every way a bind's OUTPUT is wrong: an events bind with no :output and
+; one with no :idle, a curve bind carrying both (each at its own value),
+; and an `age` idle that is not one number. All four are
+; bind_output_invalid, at the bind or at the value that is wrong.
+(timeline :title "Place output errors" :length 16b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+
+(phrase :name jump :length 8b
+  (lane :name launch :kind events (event :at 0b))
+  (lane :name curve :kind curve (keyframe :at 0b :value 0))
+  (lane :name age :kind events (event :at 0b)))
+
+(place :phrase jump :at 0b
+  (bind :lane launch :target jumpPacket :idle [0 -1 0 -1])
+  (bind :lane curve :target zoom :output packet :idle [0 -1 0 -1])
+  (bind :lane age :target jumpAge :output age :idle [0 -1]))

@@ -98,6 +98,11 @@ pub const Trigger = struct {
     /// every onset's node even when it keeps one event, because the
     /// merge set is the one fact only the conversion has.
     sources: []Diag.Span,
+    /// One origin per onset, parallel to `sources`: the same merge set,
+    /// with what placed each one. The score's companion pairs a span with
+    /// its origin by index, so two plays of one phrase item — one document
+    /// span, two writes — stay distinct.
+    origins: []derive.Origin,
     /// `sources` run boundaries, `ticks.len + 1` long; `starts[0]` is 0
     /// and `starts[ticks.len]` is `sources.len`.
     starts: []u32,
@@ -109,13 +114,20 @@ pub const Trigger = struct {
         return self.sources[self.starts[i]..self.starts[i + 1]];
     }
 
-    /// Frees `ticks`, `vel`, `sources` and `starts` with the `gpa`
-    /// `triggers` was given; the value is spent. A caller that handed
-    /// `triggers` an arena may skip it.
+    /// `originsAt` is `sourcesAt`'s parallel: the origins of those onsets.
+    pub fn originsAt(self: *const Trigger, i: usize) []const derive.Origin {
+        std.debug.assert(i + 1 < self.starts.len);
+        return self.origins[self.starts[i]..self.starts[i + 1]];
+    }
+
+    /// Frees `ticks`, `vel`, `sources`, `origins` and `starts` with the
+    /// `gpa` `triggers` was given; the value is spent. A caller that
+    /// handed `triggers` an arena may skip it.
     pub fn deinit(self: *Trigger, gpa: Allocator) void {
         gpa.free(self.ticks);
         gpa.free(self.vel);
         gpa.free(self.sources);
+        gpa.free(self.origins);
         gpa.free(self.starts);
         self.* = undefined;
     }
@@ -133,12 +145,18 @@ pub const Curve = struct {
     /// anchor, and the lane is the one node a Doc has for them, whatever
     /// run of steps a key stands for after the budget.
     sources: []Diag.Span,
+    /// One origin per key, aligned with `sources`: what placed the step a
+    /// key came from. `.none` for a bound highest-level step and a native
+    /// lane's own keyframes that no placer touched.
+    origins: []derive.Origin,
 
-    /// Frees `keys` and `sources` with the `gpa` `curve` was given; the
-    /// value is spent. The keys' `ease` texts are borrowed and outlive it.
+    /// Frees `keys`, `sources` and `origins` with the `gpa` `curve` was
+    /// given; the value is spent. The keys' `ease` texts are borrowed and
+    /// outlive it.
     pub fn deinit(self: *Curve, gpa: Allocator) void {
         gpa.free(self.keys);
         gpa.free(self.sources);
+        gpa.free(self.origins);
         self.* = undefined;
     }
 };
@@ -164,11 +182,14 @@ pub fn triggers(
     errdefer vels.deinit(gpa);
     var sources: std.ArrayList(Diag.Span) = .empty;
     errdefer sources.deinit(gpa);
+    var origins: std.ArrayList(derive.Origin) = .empty;
+    errdefer origins.deinit(gpa);
     var starts: std.ArrayList(u32) = .empty;
     errdefer starts.deinit(gpa);
     try ticks.ensureTotalCapacity(gpa, onsets.len);
     try vels.ensureTotalCapacity(gpa, onsets.len);
     try sources.ensureTotalCapacity(gpa, onsets.len);
+    try origins.ensureTotalCapacity(gpa, onsets.len);
     try starts.ensureTotalCapacity(gpa, onsets.len + 1);
     starts.appendAssumeCapacity(0);
 
@@ -182,6 +203,7 @@ pub fn triggers(
             const last = &vels.items[vels.items.len - 1];
             if (o.vel > last.*) last.* = o.vel;
             sources.appendAssumeCapacity(o.span);
+            origins.appendAssumeCapacity(o.origin);
             continue;
         }
         // A new tick CLOSES the run before it, so the boundary goes in
@@ -190,6 +212,7 @@ pub fn triggers(
         ticks.appendAssumeCapacity(tick);
         vels.appendAssumeCapacity(o.vel);
         sources.appendAssumeCapacity(o.span);
+        origins.appendAssumeCapacity(o.origin);
     }
     // The last run's end.
     starts.appendAssumeCapacity(@intCast(sources.items.len));
@@ -199,6 +222,7 @@ pub fn triggers(
         .vel = try vels.toOwnedSlice(gpa),
         .aggregated = aggregated,
         .sources = try sources.toOwnedSlice(gpa),
+        .origins = try origins.toOwnedSlice(gpa),
         .starts = try starts.toOwnedSlice(gpa),
     };
 }
@@ -218,25 +242,32 @@ pub fn curve(
     opts: CurveOptions,
     diags: *Diag.List,
 ) Error!Curve {
+    return curveAs(gpa, index, lane.range, lane.span, hints, mapper, opts, diags);
+}
+
+/// `curve` with the two facts it reads off a `Doc.Lane` — its `:range`
+/// and its span — handed in, so a PLACEMENT lane, which has a phrase
+/// lane rather than a document lane, prints exactly as a native one.
+pub fn curveAs(
+    gpa: Allocator,
+    index: *const derive.LaneIndex,
+    range: ?[2]f32,
+    span: Diag.Span,
+    hints: []const EaseHint,
+    mapper: *pos.Mapper,
+    opts: CurveOptions,
+    diags: *Diag.List,
+) Error!Curve {
     const source_steps: u32 = @intCast(index.steps.len);
 
     // A NATIVE lane is printed as authored — every keyframe, its easing
     // verbatim, its value literal, and each key its own document node.
     // Nothing below this line runs for one.
-    if (!index.bound) {
-        const keys = try nativeKeys(gpa, index, mapper);
-        errdefer gpa.free(keys);
-        const sources = try gpa.alloc(Diag.Span, keys.len);
-        for (index.steps, sources) |src, *dst| dst.* = src.span;
-        return .{ .keys = keys, .source_steps = source_steps, .sources = sources };
-    }
+    if (!index.bound) return nativeCurve(gpa, index, mapper, source_steps);
 
     const mode: simplify.Mode = if (opts.ease_linear) .linear else .hold;
-    const raw = try boundKeys(gpa, lane, index, mapper, @tagName(mode));
+    const raw = try boundKeys(gpa, range, index, mapper, @tagName(mode));
     defer gpa.free(raw);
-
-    var out: std.ArrayList(simplify.Key) = .empty;
-    errdefer out.deinit(gpa);
 
     // Every hint is decided ONCE, up front — verified into a span or
     // dropped with its diagnostic — so a hint that loses cannot be
@@ -244,20 +275,61 @@ pub fn curve(
     const spans = if (opts.no_hints)
         &[_]Span{}
     else
-        try verifiedSpans(gpa, lane, index, raw, hints, opts.eps, diags);
+        try verifiedSpans(gpa, span, index, raw, hints, opts.eps, diags);
     defer gpa.free(spans);
 
-    // Then one walk, alternating between the spans a verified hint owns
-    // (two keys, the hinted easing) and the runs between them (the two
-    // budget stages).
+    const keys = try budgetWalk(gpa, raw, spans, mode, opts.eps, mapper);
+    errdefer gpa.free(keys);
+    return boundCurve(gpa, keys, span, source_steps);
+}
+
+/// A native lane's `Curve`: every step is a key with its own span and
+/// origin, so the companion can say what placed it.
+fn nativeCurve(
+    gpa: Allocator,
+    index: *const derive.LaneIndex,
+    mapper: *pos.Mapper,
+    source_steps: u32,
+) Error!Curve {
+    const keys = try nativeKeys(gpa, index, mapper);
+    errdefer gpa.free(keys);
+    const sources = try gpa.alloc(Diag.Span, keys.len);
+    errdefer gpa.free(sources);
+    const origins = try gpa.alloc(derive.Origin, keys.len);
+    errdefer gpa.free(origins);
+    for (index.steps, sources, origins) |src, *dst, *origin| {
+        dst.* = src.span;
+        origin.* = src.origin;
+    }
+    return .{
+        .keys = keys,
+        .source_steps = source_steps,
+        .sources = sources,
+        .origins = origins,
+    };
+}
+
+/// One walk over a bound lane's steps, alternating between the spans a
+/// verified hint owns (two keys, the hinted easing) and the runs between
+/// them (the two budget stages). Returns `gpa`'s keys.
+fn budgetWalk(
+    gpa: Allocator,
+    raw: []const simplify.Key,
+    spans: []const Span,
+    mode: simplify.Mode,
+    eps: f32,
+    mapper: *pos.Mapper,
+) Error![]simplify.Key {
+    var out: std.ArrayList(simplify.Key) = .empty;
+    errdefer out.deinit(gpa);
     var at: usize = 0;
     var next: usize = 0;
     while (at < raw.len) {
         while (next < spans.len and spans[next].start < at) next += 1;
-        const span: ?Span = if (next < spans.len) spans[next] else null;
-        const gap_end = if (span) |sp| sp.start else raw.len;
-        if (gap_end > at) try appendBudgeted(gpa, &out, raw[at..gap_end], mode, opts.eps, mapper);
-        if (span) |sp| {
+        const owned: ?Span = if (next < spans.len) spans[next] else null;
+        const gap_end = if (owned) |sp| sp.start else raw.len;
+        if (gap_end > at) try appendBudgeted(gpa, &out, raw[at..gap_end], mode, eps, mapper);
+        if (owned) |sp| {
             try out.append(gpa, raw[sp.start]);
             var last = raw[sp.end];
             last.ease = sp.ease;
@@ -268,14 +340,28 @@ pub fn curve(
             at = gap_end;
         }
     }
+    return out.toOwnedSlice(gpa);
+}
 
-    // A bound lane's keys all name the lane: the steps behind them are the
-    // anchor's, and no Doc node stands for one.
-    const keys = try out.toOwnedSlice(gpa);
-    errdefer gpa.free(keys);
+/// A bound lane's `Curve`: every key names the LANE, because the steps
+/// behind them are the anchor's and no Doc node stands for one.
+fn boundCurve(
+    gpa: Allocator,
+    keys: []simplify.Key,
+    span: Diag.Span,
+    source_steps: u32,
+) Error!Curve {
     const sources = try gpa.alloc(Diag.Span, keys.len);
-    @memset(sources, lane.span);
-    return .{ .keys = keys, .source_steps = source_steps, .sources = sources };
+    errdefer gpa.free(sources);
+    @memset(sources, span);
+    const origins = try gpa.alloc(derive.Origin, keys.len);
+    @memset(origins, .none);
+    return .{
+        .keys = keys,
+        .source_steps = source_steps,
+        .sources = sources,
+        .origins = origins,
+    };
 }
 
 // ---- the pieces ----
@@ -302,7 +388,7 @@ fn nativeKeys(
 /// otherwise. Caller owns.
 fn boundKeys(
     gpa: Allocator,
-    lane: *const doc.Lane,
+    range: ?[2]f32,
     index: *const derive.LaneIndex,
     mapper: *pos.Mapper,
     ease_name: []const u8,
@@ -310,7 +396,7 @@ fn boundKeys(
     const raw = try gpa.alloc(simplify.Key, index.steps.len);
     for (index.steps, raw) |src, *dst| dst.* = .{
         .tick = mapper.position(src.tick),
-        .value = scaled(src.value, src.ncomp, lane.range),
+        .value = scaled(src.value, src.ncomp, range),
         .ncomp = src.ncomp,
         .ease = ease_name,
     };
@@ -326,7 +412,7 @@ const Span = struct { start: usize, end: usize, ease: []const u8 };
 /// with `ease_hint_mismatch`.
 fn verifiedSpans(
     gpa: Allocator,
-    lane: *const doc.Lane,
+    span: Diag.Span,
     index: *const derive.LaneIndex,
     raw: []const simplify.Key,
     hints: []const EaseHint,
@@ -347,7 +433,7 @@ fn verifiedSpans(
             try diags.add(
                 .ease_hint_mismatch,
                 .warning,
-                lane.span,
+                span,
                 "lane {s}: the steps between ticks {d} and {d} are not {s} within {d} — the " ++
                     "hint is dropped and the steps win",
                 .{ index.name, h.from, h.to, h.ease, eps },
@@ -362,11 +448,11 @@ fn verifiedSpans(
     std.mem.sort(Span, out.items, {}, spanBefore);
     var kept: usize = 0;
     var reach: usize = 0;
-    for (out.items) |span| {
-        if (kept != 0 and span.start <= reach) continue;
-        out.items[kept] = span;
+    for (out.items) |candidate| {
+        if (kept != 0 and candidate.start <= reach) continue;
+        out.items[kept] = candidate;
         kept += 1;
-        reach = span.end;
+        reach = candidate.end;
     }
     out.shrinkRetainingCapacity(kept);
     return out.toOwnedSlice(gpa);

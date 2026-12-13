@@ -112,9 +112,9 @@ fn writeJson(
     for (d.map.bars) |b| try j.write(b);
     try j.endArray();
     try writeLength(&j, &d.map);
-    try writeSections(&j, d.sections);
-    try writeCues(&j, d.cues);
-    try writeLanes(&j, d.lanes);
+    try writeSections(&j, d.sections, &d.relations);
+    try writeCues(&j, d.cues, &d.relations);
+    try writeLanes(&j, d.lanes, &d.relations);
     try j.endObject();
 
     try j.endObject();
@@ -263,11 +263,18 @@ fn writeLength(j: *Stringify, map: *const tempura.time.TimeMap.TimeMap) Cli.Erro
     try j.endObject();
 }
 
-/// `sections`: the named windows.
-fn writeSections(j: *Stringify, sections: []const tempura.time.derive.Section) Cli.Error!void {
+/// `sections`: the named windows, and how each closes when the document
+/// says more than `:dur` — a literal `:until` or a relation that landed.
+/// Each key rides only when it has something to say, so a legacy
+/// document's section object is exactly what it always was.
+fn writeSections(
+    j: *Stringify,
+    sections: []const tempura.time.derive.Section,
+    relations: *const tempura.time.derive.RelationTable,
+) Cli.Error!void {
     try j.objectField("sections");
     try j.beginArray();
-    for (sections) |s| {
+    for (sections, 0..) |s, i| {
         try j.beginObject();
         try j.objectField("name");
         try j.write(s.name);
@@ -275,21 +282,46 @@ fn writeSections(j: *Stringify, sections: []const tempura.time.derive.Section) C
         try j.write(s.at);
         try j.objectField("dur");
         try j.write(s.dur);
+        if (i < relations.sections.len) {
+            const end = relations.sections[i].end;
+            if (end.rel) |r| {
+                try j.objectField("until_relation");
+                try writeRelation(j, r);
+            } else if (end.until) |lit| {
+                try j.objectField("until");
+                try writeLiteral(j, lit);
+            }
+        }
         try j.endObject();
     }
     try j.endArray();
 }
 
-/// `cues`: the named points.
-fn writeCues(j: *Stringify, cues: []const tempura.time.derive.Cue) Cli.Error!void {
+/// `cues`: the named points, with the `:id` a relation names and the
+/// relation that positioned one, each present only when it exists.
+fn writeCues(
+    j: *Stringify,
+    cues: []const tempura.time.derive.Cue,
+    relations: *const tempura.time.derive.RelationTable,
+) Cli.Error!void {
     try j.objectField("cues");
     try j.beginArray();
-    for (cues) |c| {
+    for (cues, 0..) |c, i| {
         try j.beginObject();
         try j.objectField("name");
         try j.write(c.name);
         try j.objectField("at");
         try j.write(c.at);
+        if (i < relations.cues.len) {
+            if (relations.cues[i].id) |id| {
+                try j.objectField("id");
+                try j.write(id);
+            }
+            if (relations.cues[i].at.rel) |r| {
+                try j.objectField("at_relation");
+                try writeRelation(j, r);
+            }
+        }
         try j.endObject();
     }
     try j.endArray();
@@ -297,10 +329,14 @@ fn writeCues(j: *Stringify, cues: []const tempura.time.derive.Cue) Cli.Error!voi
 
 /// `lanes`: one object per lane with the content the echo only counts —
 /// every onset and every step, spelled out.
-fn writeLanes(j: *Stringify, lanes: []const tempura.time.derive.LaneIndex) Cli.Error!void {
+fn writeLanes(
+    j: *Stringify,
+    lanes: []const tempura.time.derive.LaneIndex,
+    relations: *const tempura.time.derive.RelationTable,
+) Cli.Error!void {
     try j.objectField("lanes");
     try j.beginArray();
-    for (lanes) |l| {
+    for (lanes, 0..) |l, i| {
         try j.beginObject();
         try j.objectField("name");
         try j.write(l.name);
@@ -308,11 +344,137 @@ fn writeLanes(j: *Stringify, lanes: []const tempura.time.derive.LaneIndex) Cli.E
         try j.write(@tagName(l.kind));
         try j.objectField("bound");
         try j.write(l.bound);
+        // A placement lane says what drives it; the keys are absent for a
+        // declared lane, so a legacy document's JSON is byte-identical.
+        switch (l.owner) {
+            .placed => |p| {
+                try j.objectField("placement");
+                try j.write(p.place);
+                try j.objectField("binding");
+                try j.write(p.bind);
+                try j.objectField("target");
+                try j.write(l.target);
+                // What the target writes: the npm decoder's `output`,
+                // which is null on every lane that is not a placement's.
+                try j.objectField("output");
+                try j.write(if (l.output) |o| @tagName(o) else null);
+                // The `(place …)`'s own `:at` relation, spelled as the
+                // cue's `at_relation` is.
+                if (placementRelation(relations, p.place)) |r| {
+                    try j.objectField("at_relation");
+                    try writeRelation(j, r);
+                }
+            },
+            .lane => {},
+        }
         try writeOnsets(j, l.onsets);
         try writeSteps(j, l.steps);
+        try writeLaneRelations(j, relations, i);
         try j.endObject();
     }
     try j.endArray();
+}
+
+/// A lane's relation-positioned notes, keyframes and clips, each with its
+/// `kind` and its index among its own kind on that lane. Absent — not an
+/// empty array — when the lane has none.
+fn writeLaneRelations(
+    j: *Stringify,
+    relations: *const tempura.time.derive.RelationTable,
+    lane: usize,
+) Cli.Error!void {
+    var wrote = false;
+    for (relations.content) |slot| {
+        const mine = switch (slot.owner) {
+            .lane => |index| index == lane,
+            .phrase, .place => false,
+        };
+        if (!mine) continue;
+        switch (slot.kind) {
+            .note, .keyframe, .clip => {
+                if (!wrote) {
+                    try j.objectField("relations");
+                    try j.beginArray();
+                    wrote = true;
+                }
+                try j.beginObject();
+                try j.objectField("kind");
+                try j.write(@tagName(slot.kind));
+                try j.objectField("index");
+                try j.write(slot.index);
+                try writeRelationFields(j, slot.rel);
+                try j.endObject();
+            },
+            // A formula lane's origins: which end of the origin, its
+            // relation and where that end landed.
+            .origin_from, .origin_until => {
+                if (!wrote) {
+                    try j.objectField("relations");
+                    try j.beginArray();
+                    wrote = true;
+                }
+                try j.beginObject();
+                try j.objectField("part");
+                try j.write(if (slot.kind == .origin_from) "from" else "until");
+                try j.objectField("index");
+                try j.write(slot.index);
+                try j.objectField("tick");
+                try j.write(slot.tick);
+                try writeRelationFields(j, slot.rel);
+                try j.endObject();
+            },
+            .place => {},
+        }
+    }
+    if (wrote) try j.endArray();
+}
+
+/// The `(place …)` at `place`'s own `:at` relation, from the table's
+/// placement slot — what a placement lane's `at_relation` spells.
+fn placementRelation(
+    relations: *const tempura.time.derive.RelationTable,
+    place: usize,
+) ?tempura.time.Relations.Relation {
+    for (relations.content) |slot| {
+        if (slot.kind != .place) continue;
+        switch (slot.owner) {
+            .place => |p| if (p == place) return slot.rel,
+            else => {},
+        }
+    }
+    return null;
+}
+
+/// One relation as the studio reads it: its edge, the landmark's name and
+/// the offset as written — `{"edge": "start", "target": "chorus",
+/// "offset": {"value": -1, "unit": "b"}}` — with `offset` omitted when
+/// none was written.
+fn writeRelation(j: *Stringify, r: tempura.time.Relations.Relation) Cli.Error!void {
+    try j.beginObject();
+    try writeRelationFields(j, r);
+    try j.endObject();
+}
+
+/// A relation's fields, for when they ride inside a lane's slot object.
+fn writeRelationFields(j: *Stringify, r: tempura.time.Relations.Relation) Cli.Error!void {
+    try j.objectField("edge");
+    try j.write(r.edge.head());
+    try j.objectField("target");
+    try j.write(r.target);
+    if (r.offset) |lit| {
+        try j.objectField("offset");
+        try writeLiteral(j, lit);
+    }
+}
+
+/// One position literal: its value and its unit's own spelling.
+fn writeLiteral(j: *Stringify, lit: tempura.time.Pos.Literal) Cli.Error!void {
+    try j.beginObject();
+    try j.objectField("value");
+    try writeFloat(j, lit.value);
+    try j.objectField("unit");
+    try j.write(@tagName(lit.unit));
+    try j.endObject();
 }
 
 /// A lane's `onsets`.
@@ -470,6 +632,57 @@ test "timeline --json: sections, cues and per-lane onsets are all there" {
     try t.expectEqual(@as(usize, 3), lanes[1].object.get("steps").?.array.items.len);
 }
 
+test "timeline --json: relations ride on the section, cue and lane they placed" {
+    const path = try Cli.repoPath(t.allocator, "src/cli/testdata/relations.sjon");
+    defer t.allocator.free(path);
+    var c = try Cli.invoke(&.{ "tempura", "timeline", path, "--json" });
+    defer c.deinit();
+    try t.expectEqual(Cli.Exit.ok, c.code);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, c.out.written(), .{});
+    defer parsed.deinit();
+    const tl = parsed.value.object.get("timeline").?.object;
+
+    // `wide` and `close` close on relations; `chorus` on a literal
+    // `:until`. Each key is present only when it has something to say.
+    const sections = tl.get("sections").?.array.items;
+    const wide = sections[0].object;
+    try t.expect(wide.get("until") == null);
+    const until_rel = wide.get("until_relation").?.object;
+    try t.expectEqualStrings("start", until_rel.get("edge").?.string);
+    try t.expectEqualStrings("close", until_rel.get("target").?.string);
+    try t.expect(until_rel.get("offset") == null);
+    try t.expect(sections[1].object.get("until_relation") != null);
+    const chorus = sections[2].object;
+    try t.expect(chorus.get("until_relation") == null);
+    try t.expectEqual(@as(i64, 52), chorus.get("until").?.object.get("value").?.integer);
+    try t.expectEqualStrings("b", chorus.get("until").?.object.get("unit").?.string);
+
+    // Cues carry their ids; their positions are literals here.
+    const cues = tl.get("cues").?.array.items;
+    try t.expectEqualStrings("call", cues[0].object.get("id").?.string);
+    try t.expectEqualStrings("accent", cues[1].object.get("id").?.string);
+    try t.expect(cues[0].object.get("at_relation") == null);
+
+    // The lanes' relation-positioned keys, by lane index: `shot` has the
+    // cut; a formula lane says nothing; `zoom` has two, the second with a
+    // -1b offset.
+    const lanes = tl.get("lanes").?.array.items;
+    try t.expect(lanes[1].object.get("relations") == null);
+    const shot = lanes[0].object.get("relations").?.array.items;
+    try t.expectEqual(@as(usize, 1), shot.len);
+    try t.expectEqualStrings("keyframe", shot[0].object.get("kind").?.string);
+    try t.expectEqual(@as(i64, 1), shot[0].object.get("index").?.integer);
+    try t.expectEqualStrings("chorus", shot[0].object.get("target").?.string);
+
+    const zoom = lanes[4].object.get("relations").?.array.items;
+    try t.expectEqual(@as(usize, 2), zoom.len);
+    try t.expectEqualStrings("close", zoom[0].object.get("target").?.string);
+    const back = zoom[1].object.get("offset").?.object;
+    try t.expectEqual(@as(i64, -1), back.get("value").?.integer);
+    try t.expectEqualStrings("b", back.get("unit").?.string);
+}
+
 test "timeline -o: the artifact goes to the file and stdout stays empty" {
     const a = t.allocator;
     const path = try Cli.repoPath(a, "corpus/tempo-three-conductors-native/doc.sjon");
@@ -551,4 +764,56 @@ test "timeline: a defective document still echoes a map, and exits 1" {
     try t.expectEqual(Cli.Exit.errors, c.code);
     try t.expect(c.out.written().len > 0);
     try t.expect(std.mem.indexOf(u8, c.err.written(), "lane_duplicate") != null);
+}
+
+test "timeline --json: a placement lane names its placement, binding and target" {
+    const path = try Cli.repoPath(t.allocator, "src/cli/testdata/place.sjon");
+    defer t.allocator.free(path);
+    var c = try Cli.invoke(&.{ "tempura", "timeline", path, "--json" });
+    defer c.deinit();
+    try t.expectEqual(Cli.Exit.ok, c.code);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, c.out.written(), .{});
+    defer parsed.deinit();
+    const lanes = parsed.value.object.get("timeline").?.object.get("lanes").?.array.items;
+    // Eight declared lanes, then the placement's two binds.
+    try t.expectEqual(@as(usize, 10), lanes.len);
+    try t.expect(lanes[0].object.get("placement") == null);
+    // A placement lane says its output and the placement's own `:at`
+    // relation; a declared lane carries neither key.
+    try t.expect(lanes[0].object.get("output") == null);
+    const launch = lanes[8].object;
+    try t.expectEqualStrings("jump.launch", launch.get("name").?.string);
+    try t.expectEqual(@as(i64, 0), launch.get("placement").?.integer);
+    try t.expectEqual(@as(i64, 0), launch.get("binding").?.integer);
+    try t.expectEqualStrings("jumpPacket", launch.get("target").?.string);
+    try t.expectEqualStrings("packet", launch.get("output").?.string);
+    const at_rel = launch.get("at_relation").?.object;
+    try t.expectEqualStrings("start", at_rel.get("edge").?.string);
+    try t.expectEqualStrings("chorus", at_rel.get("target").?.string);
+    try t.expectEqual(@as(i64, -1), at_rel.get("offset").?.object.get("value").?.integer);
+    const home = lanes[9].object;
+    try t.expectEqualStrings("jump.return-home", home.get("name").?.string);
+    try t.expectEqual(@as(i64, 1), home.get("binding").?.integer);
+    try t.expectEqualStrings("recall", home.get("target").?.string);
+    try t.expect(std.meta.activeTag(home.get("output").?) == .null);
+}
+
+test "timeline --json: a formula lane's origins ride in its relations array" {
+    const path = try Cli.repoPath(t.allocator, "src/cli/testdata/origins.sjon");
+    defer t.allocator.free(path);
+    var c = try Cli.invoke(&.{ "tempura", "timeline", path, "--json" });
+    defer c.deinit();
+    try t.expectEqual(Cli.Exit.ok, c.code);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, t.allocator, c.out.written(), .{});
+    defer parsed.deinit();
+    const lanes = parsed.value.object.get("timeline").?.object.get("lanes").?.array.items;
+    const call = lanes[1].object.get("relations").?.array.items;
+    try t.expectEqual(@as(usize, 1), call.len);
+    try t.expectEqualStrings("from", call[0].object.get("part").?.string);
+    try t.expectEqual(@as(i64, 0), call[0].object.get("index").?.integer);
+    try t.expectEqual(@as(i64, 8 * tempura.time.Grid.TPQ), call[0].object.get("tick").?.integer);
+    try t.expectEqualStrings("at-cue", call[0].object.get("edge").?.string);
+    try t.expectEqualStrings("call", call[0].object.get("target").?.string);
 }

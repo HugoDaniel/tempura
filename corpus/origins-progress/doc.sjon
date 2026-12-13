@@ -1,0 +1,15 @@
+; A window written as a `progress` origin, both ways: `pushAmt` is 0 when
+; `close` opens and 1 where it shuts, clamped outside; `waterAmt` is the
+; same line unbounded, so it runs negative before and past 1 after. The
+; landmarks are the section's two edges, so moving the window moves both.
+(timeline :title "Progress" :length 32b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0q :sig [4 4])
+
+(section :name close :at 16b :dur 8b)
+
+(lane :name push :kind formula :target pushAmt
+  :expr (progress (start close) (end close) :outside clamp))
+(lane :name water :kind formula :target waterAmt
+  :expr (progress (start close) (end close) :outside extend))

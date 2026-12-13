@@ -1,0 +1,13 @@
+; A meter whose beat changes length — `[4 4]` to `[7 8]` — is a score
+; where pacer's `beat` stops being the musical beat, so the origin has no
+; exact lowering. The load succeeds and lands the origin; the export says
+; origin_unsupported at the lane's own form and does not emit the track.
+(timeline :title "Origin unsupported" :length 16bar :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+(meter-point :at 4bar :sig [7 8])
+
+(section :name close :at 8b :dur 2b)
+
+(lane :name f :kind formula :target f :expr (since (start close)))

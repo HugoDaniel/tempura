@@ -13,6 +13,7 @@ const Diag = @import("../Diag.zig");
 const doc = @import("../doc/doc.zig");
 const Grid = @import("../time/Grid.zig");
 const Pos = @import("../time/Pos.zig");
+const Relations = @import("../time/Relations.zig");
 const TimeMap = @import("../time/TimeMap.zig");
 
 const Op = @import("Op.zig");
@@ -21,6 +22,7 @@ const Select = @import("Select.zig");
 const Snap = @import("Snap.zig");
 const locate = @import("locate.zig");
 const ops_quantize = @import("ops_quantize.zig");
+const revision_file = @import("revision.zig");
 const value = @import("value.zig");
 
 const testing = std.testing;
@@ -166,6 +168,9 @@ pub fn planWith(
     map.invariants();
     var b: Plan.Builder = .init(gpa);
     errdefer b.deinit();
+    // The plan says which text it was made against (`apply`'s header) — a
+    // refused one too, so its spans can be read against the right bytes.
+    b.revision = revision_file.revision(tree.source);
     if (try refuseOffGrid(&b, op)) return b.finish();
 
     var loc: locate.Map = try .init(gpa, tree);
@@ -242,6 +247,8 @@ const Ctx = struct {
             .insert_tempo => |x| try self.insertTempo(x),
             .insert_meter => |x| try self.insertMeter(x),
             .rename => |x| try self.rename(x),
+            .reorder => |x| try self.reorder(x),
+            .retarget => |x| try self.retarget(x),
             .bind => |x| try self.bind(x),
             .unbind => |x| try self.unbind(x),
             // The one operation of plan 07's table that reads an
@@ -260,10 +267,43 @@ const Ctx = struct {
 
     /// The address of the form whose span is `span`.
     ///
-    /// The one place a pass-through pacer form is stopped: the studio
-    /// edits those through pacer's own spans, so an operation that lands
-    /// inside one is refused rather than half-done.
+    /// Two things are stopped here rather than answered. A pass-through
+    /// pacer form: the studio edits those through pacer's own spans, so an
+    /// operation that lands inside one is refused rather than half-done.
+    /// And a node under a keyword: every caller then asks `parent` and
+    /// `slot` for a container, and those are positional facts about a
+    /// note, a lane, a root — a keyword's value has no slot, and is
+    /// refused as not a target rather than handed out without one. The
+    /// edits that descend through a keyword write through `siteOf`.
     fn where(self: *Ctx, span: Diag.Span) Error!?locate.Where {
+        if (try self.refusePassthrough(span)) return null;
+        const w = try self.loc.at(self.arena, span) orelse {
+            try self.refuseUnaddressable(span);
+            return null;
+        };
+        if (w.site.throughKeyword()) {
+            try self.refuseUnderKeyword(span);
+            return null;
+        }
+        return w;
+    }
+
+    /// The address of the node whose span is `span`, wherever it sits — a
+    /// keyword's value included. The join of the two edits that replace a
+    /// LANDMARK TOKEN (`tokenSwaps`): a `retarget`'s and a landmark's
+    /// `rename`'s, each landing where the author wrote the token, a
+    /// formula lane's `:expr` and a keyframe's `:at` alike (`["expr",1,0,0]`,
+    /// `[1,"at",0]`). Null when the span is inside a pass-through pacer
+    /// form (refused) or names no node (said by the caller).
+    fn siteOf(self: *Ctx, span: Diag.Span) Error!?locate.Site {
+        if (try self.refusePassthrough(span)) return null;
+        const w = try self.loc.at(self.arena, span);
+        return if (w) |got| got.site else null;
+    }
+
+    /// Whether `span` lies inside a pass-through pacer form, refusing when
+    /// it does.
+    fn refusePassthrough(self: *Ctx, span: Diag.Span) Error!bool {
         for (self.d.passthrough) |pt| {
             if (span.start >= pt.span.start and span.end <= pt.span.end) {
                 try self.b.refuse(
@@ -272,12 +312,25 @@ const Ctx = struct {
                     "({s} …) passes through to pacer; tempura does not edit it",
                     .{pt.head},
                 );
-                return null;
+                return true;
             }
         }
-        const w = try self.loc.at(self.arena, span);
-        if (w == null) try self.refuseUnaddressable(span);
-        return w;
+        return false;
+    }
+
+    /// An operation asked `where` for a node that is a keyword's value:
+    /// nothing a document can say makes it — every `Doc` node an operation
+    /// addresses is a positional child or a root — so it is this engine's
+    /// own mistake, and it is said out loud rather than answered with a
+    /// slot that is not one.
+    fn refuseUnderKeyword(self: *Ctx, span: Diag.Span) Error!void {
+        try self.b.refuse(
+            .sjon_diagnostic,
+            span,
+            "the form at {d}..{d} sits under a keyword, where only a landmark token is " ++
+                "replaced; this operation addresses positional children and roots",
+            .{ span.start, span.end },
+        );
     }
 
     /// The document and its tree disagree: a form the `Doc` holds that
@@ -411,14 +464,27 @@ const Ctx = struct {
     /// The source text of `key`'s value on the form at `span`, or null
     /// when the form does not carry that key.
     fn keyText(self: *Ctx, span: Diag.Span, key: []const u8) ?[]const u8 {
+        const s = self.tree.spanOf(self.valueNode(span, key) orelse return null);
+        return self.tree.source[s.start..s.end];
+    }
+
+    /// The span of `key`'s VALUE on the form at `span`: where a refusal
+    /// about that key points. Null when the form does not carry it.
+    fn keySpan(self: *Ctx, span: Diag.Span, key: []const u8) ?Diag.Span {
+        const s = self.tree.spanOf(self.valueNode(span, key) orelse return null);
+        return .{ .start = s.start, .end = s.end };
+    }
+
+    /// The tree node of `key`'s value on the form at `span`, or null when
+    /// the form does not carry that key.
+    fn valueNode(self: *Ctx, span: Diag.Span, key: []const u8) ?sjon.Ast.NodeIndex {
         const idx = self.nodeOf(span) orelse return null;
         if (self.tree.tagOf(idx) != .form) return null;
         for (self.tree.formHeader(idx).children) |child| {
             if (self.tree.tagOf(child) != .kvpair) continue;
             const kv = self.tree.kvpairHeader(child);
             if (!std.mem.eql(u8, kv.key, key)) continue;
-            const s = self.tree.spanOf(kv.value);
-            return self.tree.source[s.start..s.end];
+            return kv.value;
         }
         return null;
     }
@@ -673,9 +739,14 @@ const Ctx = struct {
         return f;
     }
 
+    /// `remove`: every target out — a child from its lane, a root from
+    /// the document. A section or a cue is a LANDMARK, so before anything
+    /// is planned the relations that name it are asked for: one the plan
+    /// would leave behind stops the whole removal (`refuseInUse`).
     fn remove(self: *Ctx, sel: Select.Select) Error!void {
         var r = (try self.targets(sel)) orelse return;
         defer r.deinit();
+        if (try self.refuseInUse(r.targets)) return;
         for (r.targets) |t| {
             const w = (try self.where(t.span)) orelse return;
             if (w.parent) |parent| {
@@ -683,6 +754,123 @@ const Ctx = struct {
             } else {
                 try self.b.removeRoot(w.slot);
             }
+        }
+    }
+
+    /// A section or a cue that relations the plan LEAVES still name is not
+    /// deleted out from under them: the reload would say `reference_dangling`
+    /// or `not_cross_ref` about every one. A reference whose own form goes
+    /// in the same plan does not count — a section removed with the section
+    /// it closes on, a keyframe removed with the landmark it sits on — and
+    /// an origin's always does, since `remove` never removes a lane.
+    ///
+    /// Refused on the first such landmark in document order, at its own
+    /// form: how many relations stay, then the first of them. True once
+    /// refused. Only the two landmark kinds are asked; nothing else is
+    /// named by a relation.
+    fn refuseInUse(self: *Ctx, removals: []const Select.Target) Error!bool {
+        const held = try self.relations();
+        var first: ?Select.Target = null;
+        var staying: []const Held = &.{};
+        for (removals) |t| {
+            const left = try self.relationsStaying(held, t, removals);
+            if (left.len == 0) continue;
+            if (first) |kept| {
+                if (kept.span.start < t.span.start) continue;
+            }
+            first = t;
+            staying = left;
+        }
+        const t = first orelse return false;
+        const cue = t.kind == .cue;
+        const name = if (cue) self.d.cues[t.item].id.? else self.d.sections[t.item].name;
+        var text: std.Io.Writer.Allocating = .init(self.arena);
+        const w = &text.writer;
+        w.print(
+            "{d} relation(s) still name {s} `{s}` and would be left pointing at nothing",
+            .{ staying.len, if (cue) "cue" else "section", name },
+        ) catch return error.OutOfMemory;
+        self.writeReferencesTo(w, staying) catch return error.OutOfMemory;
+        try self.b.refuse(.edit_reference_in_use, t.span, "{s}", .{text.written()});
+        return true;
+    }
+
+    /// The relations that name the landmark `t` is — a section, by either
+    /// of its two edges, or a cue by its `:id` — and whose own form no
+    /// target removes, in document order: the order a reader meets them
+    /// in. Empty for any other kind, and for a cue with no `:id`, which is
+    /// a point nothing can name. Arena-owned.
+    fn relationsStaying(
+        self: *Ctx,
+        held: []const Held,
+        t: Select.Target,
+        removals: []const Select.Target,
+    ) Error![]const Held {
+        const cue = t.kind == .cue;
+        if (!cue and t.kind != .section) return &.{};
+        const name = if (cue)
+            (self.d.cues[t.item].id orelse return &.{})
+        else
+            self.d.sections[t.item].name;
+        var out: std.ArrayList(Held) = .empty;
+        for (held) |h| {
+            if (h.rel.edge.namesCue() != cue) continue;
+            if (!std.mem.eql(u8, h.rel.target, name)) continue;
+            if (among(removals, h.owner) != null) continue;
+            try out.append(self.arena, h);
+        }
+        std.sort.insertion(Held, out.items, {}, byRelationStart);
+        return out.toOwnedSlice(self.arena);
+    }
+
+    /// How many forms holding a relation a removal's message spells out
+    /// before it says how many more there are.
+    const shown_most: usize = 3;
+
+    /// The first `shown_most` groups of `held`, each the relations ONE
+    /// form holds joined by `and` and the form itself —
+    /// ``(start close) and (end close -1b) on lane `zoom` `` — then how
+    /// many relations lie past them.
+    fn writeReferencesTo(self: *Ctx, w: *std.Io.Writer, held: []const Held) !void {
+        var i: usize = 0;
+        var groups: usize = 0;
+        // Bounded by `held`: every iteration passes over at least one relation.
+        while (i < held.len) {
+            var j = i + 1;
+            // Bounded by `held`: `j` only ever grows.
+            while (j < held.len and sameHolder(held[j].owner, held[i].owner)) j += 1;
+            if (groups == shown_most) break;
+            try w.writeAll(if (groups == 0) ": " else "; ");
+            for (held[i..j], 0..) |h, k| {
+                if (k > 0) try w.writeAll(" and ");
+                try h.rel.write(w);
+            }
+            try w.writeAll(if (held[i].owner == .origin) " in " else " on ");
+            try self.writeOwnerTo(w, held[i].owner);
+            groups += 1;
+            i = j;
+        }
+        if (i < held.len) try w.print("; and {d} more", .{held.len - i});
+    }
+
+    /// The form that holds `o`'s relation, as a message names it.
+    fn writeOwnerTo(self: *Ctx, w: *std.Io.Writer, o: Owner) !void {
+        const d = self.d;
+        switch (o) {
+            .section => |s| try w.print("section `{s}`'s :{s}", .{
+                d.sections[s.item].name,
+                if (s.end) "until" else "at",
+            }),
+            // A cue an `(at-cue …)` names always has the `:id`; the display
+            // name stands in for the one a defective document lacks.
+            .cue => |j| try w.print("cue `{s}`'s :at", .{d.cues[j].id orelse d.cues[j].name}),
+            .origin => |g| try w.print("lane `{s}`'s expression", .{d.lanes[g.lane].name}),
+            .place => |i| try w.print("the placement of phrase `{s}`", .{d.places[i].phrase}),
+            .note,
+            .keyframe,
+            .clip,
+            .event,
+            => |s| try w.print("lane `{s}`", .{d.lanes[s.lane].name}),
         }
     }
 
@@ -722,9 +910,21 @@ const Ctx = struct {
     /// node keeps its comments, and a remove + insert only for the
     /// children that no longer fit where they sit. A whole-lane drag
     /// therefore touches no structure at all.
+    ///
+    /// A batch is also where landmarks move. Every `:at` it writes is
+    /// measured against the table of where each landmark will sit once
+    /// the WHOLE batch has landed (`afterOf`), and a batch that would
+    /// leave a relation stranded or a section closing before it opens is
+    /// refused before a single action is planned.
     fn moveAll(self: *Ctx, moves: []const Move) Error!void {
         if (moves.len == 0) return;
         if (try self.refuseOverlaps(moves)) return;
+
+        const shift: Shift = .{ .batch = moves };
+        const table = try self.afterOf(shift);
+        try self.refuseStranded(&table, shift);
+        try self.refuseReversed(&table);
+        if (self.b.summary.refused) return;
 
         // Targets arrive in the plan's order — lanes in document order,
         // then tick — so one lane's moves are contiguous and the roots
@@ -732,22 +932,22 @@ const Ctx = struct {
         var i: usize = 0;
         while (i < moves.len) {
             const li = moves[i].t.lane orelse {
-                try self.moveRoot(moves[i]);
+                try self.moveRoot(moves[i], &table);
                 i += 1;
                 continue;
             };
             var j = i + 1;
             while (j < moves.len and moves[j].t.lane != null and moves[j].t.lane.? == li) j += 1;
-            try self.moveInLane(li, moves[i..j]);
+            try self.moveInLane(li, moves[i..j], &table);
             i = j;
         }
     }
 
     /// A root is not sorted by anything: the document's order is the
     /// author's, and a retime never reorders roots.
-    fn moveRoot(self: *Ctx, m: Move) Error!void {
+    fn moveRoot(self: *Ctx, m: Move, table: *const After) Error!void {
         const w = (try self.where(m.t.span)) orelse return;
-        for (try self.writesFor(m)) |write| {
+        for (try self.writesFor(m, table)) |write| {
             try self.b.setKeyword(w.site, write.key, write.json.?);
         }
     }
@@ -778,7 +978,7 @@ const Ctx = struct {
     /// One lane's whole batch: the children that keep their slot
     /// (`keptSlots`) are re-spelled in place, in slot order, and the
     /// rest are relocated.
-    fn moveInLane(self: *Ctx, li: u32, moves: []const Move) Error!void {
+    fn moveInLane(self: *Ctx, li: u32, moves: []const Move, table: *const After) Error!void {
         const kids = (try self.children(li)) orelse return;
         if (kids.len == 0) return;
         const landed = (try self.laneLanding(kids, moves)) orelse return;
@@ -790,11 +990,11 @@ const Ctx = struct {
             const mi = landed.by_kid[k] orelse continue;
             if (!keep[k]) continue;
             const w = (try self.where(moves[mi].t.span)) orelse return;
-            for (try self.writesFor(moves[mi])) |write| {
+            for (try self.writesFor(moves[mi], table)) |write| {
                 try self.b.setKeyword(w.site, write.key, write.json.?);
             }
         }
-        try self.relocateChildren(kids, moves, landed, keep);
+        try self.relocateChildren(kids, moves, landed, keep, table);
     }
 
     /// The children that change slot: every removal, then every insert
@@ -807,6 +1007,7 @@ const Ctx = struct {
         moves: []const Move,
         landed: LaneLanding,
         keep: []const bool,
+        table: *const After,
     ) Error!void {
         var rest: std.ArrayList(i64) = .empty;
         defer rest.deinit(self.gpa);
@@ -839,7 +1040,8 @@ const Ctx = struct {
             };
             var out: value.Buf = .empty;
             defer out.deinit(self.gpa);
-            const copied = value.form(self.gpa, &out, self.tree, node, try self.writesFor(m));
+            const writes = try self.writesFor(m, table);
+            const copied = value.form(self.gpa, &out, self.tree, node, writes);
             if (!try self.spelled(copied, m.t.span)) return;
             const index = slotAmong(rest.items, m.to);
             try rest.insert(self.gpa, index, m.to);
@@ -869,21 +1071,28 @@ const Ctx = struct {
     /// at a bar line is four quarters and the same four bytes one quarter
     /// later are three, so a duration is re-read AT ITS NEW ANCHOR and
     /// written out again only when it would come back a different tick.
-    fn writesFor(self: *Ctx, m: Move) Error![]value.Override {
+    ///
+    /// The `:at` is the relation the position was WRITTEN as when it was
+    /// one — the offset moves and the landmark stays named — and a
+    /// section's end is written through the closing it was written with
+    /// (`endWrite`). `table` is where every landmark sits once the plan
+    /// has landed.
+    fn writesFor(self: *Ctx, m: Move, table: *const After) Error![]value.Override {
         var out: std.ArrayList(value.Override) = .empty;
         const arena = self.arena;
         if (m.to != m.t.at) {
-            try out.append(arena, .{ .key = "at", .json = try self.positionJson(m.to) });
+            const at = (try self.atJson(m.t, m.to, table)) orelse return out.toOwnedSlice(arena);
+            try out.append(arena, .{ .key = "at", .json = at });
         }
         const asked = self.durKeyOf(m.t);
         for (duration_keys) |key| {
             if (m.dur) |d| {
-                if (asked != null and std.mem.eql(u8, asked.?, key) and d != m.t.dur) {
-                    try out.append(
-                        arena,
-                        .{ .key = key, .json = try self.durationJson(@max(0, d), m.to) },
-                    );
-                    continue;
+                if (asked != null and std.mem.eql(u8, asked.?, key)) {
+                    const write = try self.lengthWrite(m, @max(0, d), key, table);
+                    if (write) |w| {
+                        try out.append(arena, w);
+                        continue;
+                    }
                 }
             }
             // An anchor that did not move cannot change what a duration
@@ -896,15 +1105,39 @@ const Ctx = struct {
         return out.toOwnedSlice(arena);
     }
 
+    /// The write for a length an operation ASKED of its target (a
+    /// `dur-too` quantize, a `resize`), or null when it is the length the
+    /// target already has. A `:dur` is compared as a length; a `:until`
+    /// end is FIXED, so a section that moves keeps its length only by
+    /// writing the end even at the same duration.
+    fn lengthWrite(
+        self: *Ctx,
+        m: Move,
+        length: i64,
+        key: []const u8,
+        table: *const After,
+    ) Error!?value.Override {
+        if (m.t.kind != .section) {
+            if (length == m.t.dur) return null;
+            return .{ .key = key, .json = try self.durationJson(length, m.to) };
+        }
+        const fixed = self.d.sections[m.t.item].until != null;
+        const moved = m.to != m.t.at;
+        const same = length == m.t.dur and !(fixed and moved);
+        if (same) return null;
+        return self.endWrite(m.t, m.to, length, table);
+    }
+
     /// Which key says how long this target lasts — and only when the
     /// document SPELLS it: a clip's window is the phrase's length times
     /// `:repeat` unless it says otherwise, and writing that out would fix
-    /// a number the document left to the phrase.
+    /// a number the document left to the phrase. A placement's the same,
+    /// and a section's is decided by its closing (`endWrite`).
     fn durKeyOf(self: *Ctx, t: Select.Target) ?[]const u8 {
         return switch (t.kind) {
             .note, .section => "dur",
             .clip => if (self.keyText(t.span, "length") != null) "length" else null,
-            .keyframe, .cue => null,
+            .keyframe, .cue, .place => null,
         };
     }
 
@@ -995,9 +1228,524 @@ const Ctx = struct {
         return try self.durationJson(was, to);
     }
 
+    // ---- landmarks ----
+    //
+    // A position written against a landmark — `(start chorus -1b)` — is
+    // not a tick the edit engine may re-spell: the tick alone cannot say
+    // what it was written against, and a literal would be left behind by
+    // the next move of the landmark. A move edits the OFFSET; a landmark
+    // that moves takes its dependents with it without touching their text.
+
+    /// The relation a target's position was WRITTEN as, or null when it
+    /// is a literal.
+    fn relationOf(self: *Ctx, t: Select.Target) ?doc.Relation {
+        return switch (t.kind) {
+            .note => self.d.lanes[t.lane.?].notes[t.item].at_rel,
+            .keyframe => self.d.lanes[t.lane.?].keyframes[t.item].at_rel,
+            .clip => self.d.lanes[t.lane.?].clips[t.item].at_rel,
+            .section => self.d.sections[t.item].at_rel,
+            .cue => self.d.cues[t.item].at_rel,
+            .place => self.d.places[t.item].at_rel,
+        };
+    }
+
+    /// The `:at` a move writes on `t`: the relation it was written as,
+    /// its offset moved to land on `to`, or a literal by the printer's
+    /// rule. Null when nothing is to be written — the offset already lands
+    /// there, or the plan was refused. `table` is where every landmark
+    /// sits once the plan has landed.
+    fn atJson(self: *Ctx, t: Select.Target, to: i64, table: *const After) Error!?[]const u8 {
+        const rel = self.relationOf(t) orelse return try self.positionJson(to);
+        const anchor = table.landmark(self.d, rel) orelse return try self.positionJson(to);
+        return self.offsetJson(rel, t.at, to, anchor);
+    }
+
+    /// `rel` re-spelled to land on `to` from a landmark at `anchor`, where
+    /// it landed on `was` before. What was written is preserved: an offset
+    /// the relation HAS keeps its unit and takes the move in it — a
+    /// written `0b` stays `0b` — and one it lacks is gained only now.
+    ///
+    /// Null when that offset is already the one it has (nothing to write)
+    /// or after a refusal.
+    fn offsetJson(self: *Ctx, rel: doc.Relation, was: i64, to: i64, anchor: i64) Error!?[]const u8 {
+        const now = landmarkNow(self.d, rel) orelse return try self.positionJson(to);
+        if (to -| anchor == was -| now) return null;
+        var moved = rel;
+        const ticks = to -| anchor;
+        if (rel.offset) |old| {
+            // A unit this build resolves no offset in cannot keep one: the
+            // loader's own words, at the offset.
+            const number = self.offsetValue(old.unit, ticks, anchor) orelse {
+                try self.refuseLanding(.offset_unsupported, rel, rel.offset_span);
+                return null;
+            };
+            moved.offset = .{ .value = number, .unit = old.unit };
+        } else {
+            moved.offset = self.gainedOffset(ticks, anchor);
+        }
+        try self.checkOffset(moved, to, anchor);
+        if (self.b.summary.refused) return null;
+        return self.relationJson(moved);
+    }
+
+    /// `ticks` as a number of `unit` measured at `anchor`, or null for a
+    /// unit this build resolves no offset in (`bar`, `s`, `f`). A beat is
+    /// the meter's own length at the anchor, a quarter the grid's, a tick
+    /// the tick.
+    fn offsetValue(self: *Ctx, unit: Pos.Unit, ticks: i64, anchor: i64) ?f64 {
+        const scaled: f64 = @floatFromInt(ticks);
+        return switch (unit) {
+            .t => scaled,
+            .q => scaled / @as(f64, @floatFromInt(Grid.TPQ)),
+            .b => scaled / @as(f64, @floatFromInt(self.beatAt(anchor))),
+            .bar, .s, .f => null,
+        };
+    }
+
+    /// One beat of the meter in force at `anchor`, in ticks.
+    fn beatAt(self: *Ctx, anchor: i64) i64 {
+        return Grid.beatTicks(self.map.barOf(anchor).meter.d);
+    }
+
+    /// The offset a relation with none GAINS: in beats while that is a
+    /// decimal of at most three digits — `1b`, `0.5b`, `0.125b` — and
+    /// otherwise in ticks, which are short, exact and the same whatever
+    /// the meter or the tick. The number itself is the shortest decimal
+    /// that reads back (`Relation.write`).
+    fn gainedOffset(self: *Ctx, ticks: i64, anchor: i64) Pos.Literal {
+        const one_beat = self.beatAt(anchor);
+        if (@rem(@as(i128, ticks) * 1000, one_beat) == 0) {
+            const beats = @as(f64, @floatFromInt(ticks)) / @as(f64, @floatFromInt(one_beat));
+            return .{ .value = beats, .unit = .b };
+        }
+        return .{ .value = @floatFromInt(ticks), .unit = .t };
+    }
+
+    /// The offset about to be written must land on EXACTLY the tick the
+    /// edit asked for — the arithmetic the document resolves through,
+    /// asked before anything is. A failure is the loader's own code, said
+    /// at that offset; a `b` or `q` decimal too fine for its unit (a tick
+    /// in ten quadrillion) is `edit_inexact`, the engine's own word for a
+    /// landing it cannot make exactly.
+    fn checkOffset(self: *Ctx, moved: doc.Relation, to: i64, anchor: i64) Error!void {
+        const token = offsetToken(moved);
+        switch (Relations.landFrom(self.map, moved.offset, anchor)) {
+            .tick => |landed| if (landed != to) {
+                try self.b.refuse(
+                    .edit_inexact,
+                    token,
+                    "this offset cannot be spelled to land on tick {d}: a {s} literal has fewer " ++
+                        "digits than that; move by a whole number of them",
+                    .{ to, Relations.unitText(moved.offset.?.unit) },
+                );
+            },
+            .failed => |why| try self.refuseLanding(why, moved, token),
+        }
+    }
+
+    /// A relation that cannot land where the plan puts it: the loader's
+    /// code for that fact and the loader's sentence, at `token` — the
+    /// offset the plan is about to write when it writes one, and the
+    /// loader's own token when the plan leaves the relation as written —
+    /// so a host shows the same complaint before the edit as the reload
+    /// would after it.
+    fn refuseLanding(
+        self: *Ctx,
+        why: Relations.Failure,
+        rel: doc.Relation,
+        token: Diag.Span,
+    ) Error!void {
+        var text: std.Io.Writer.Allocating = .init(self.arena);
+        rel.write(&text.writer) catch return error.OutOfMemory;
+        const shown = text.written();
+        switch (why) {
+            .negative => try self.b.refuse(
+                .position_negative,
+                token,
+                "{s} would land before the start of the timeline",
+                .{shown},
+            ),
+            .overflow => try self.b.refuse(
+                .tick_overflow,
+                token,
+                "{s} would land past the grid ceiling {d}",
+                .{ shown, Grid.MAX_TICK },
+            ),
+            // `b` is a resolved unit, so a beat refused here left its meter.
+            .offset_unsupported => {
+                const reason = if (rel.offset.?.unit == .b)
+                    "a beat offset may not cross a meter change"
+                else
+                    "an offset in this unit is not supported yet; write it in q, t or b";
+                try self.b.refuse(.offset_unsupported, token, "{s}: {s}", .{ reason, shown });
+            },
+            .not_integer => try self.b.refuse(
+                .position_not_integer,
+                token,
+                "an offset in t is a whole number of ticks: {s}",
+                .{shown},
+            ),
+            // The landing arithmetic answers with these four and no others.
+            else => unreachable,
+        }
+    }
+
+    /// A relation as the JSON an action carries: its text by the one
+    /// spelling (`Relation.write`), through the SJON bridge. Null after a
+    /// refusal — text this engine wrote itself is always one value.
+    fn relationJson(self: *Ctx, rel: doc.Relation) Error!?[]const u8 {
+        var text: std.Io.Writer.Allocating = .init(self.arena);
+        rel.write(&text.writer) catch return error.OutOfMemory;
+        var out: value.Buf = .empty;
+        defer out.deinit(self.gpa);
+        if (!try value.source(self.gpa, &out, text.written())) {
+            try self.b.refuse(
+                .sjon_diagnostic,
+                rel.span,
+                "{s} is not one value an action can carry",
+                .{text.written()},
+            );
+            return null;
+        }
+        return try self.arena.dupe(u8, out.items);
+    }
+
+    /// The one write that puts a section's END at `at + dur`, through the
+    /// closing the section was WRITTEN with: `:dur` stays `:dur`, a literal
+    /// `:until` is re-spelled as a position, and a relational `:until`
+    /// keeps its relation and takes the offset that lands there. The
+    /// schema wants exactly one of the two keys, so a `:dur` written onto
+    /// a `:until` section is a document that does not load. Null after a
+    /// refusal, or when the relation's offset already lands there.
+    fn endWrite(
+        self: *Ctx,
+        t: Select.Target,
+        at: i64,
+        dur: i64,
+        table: *const After,
+    ) Error!?value.Override {
+        const end = at +| dur;
+        const s = self.d.sections[t.item];
+        const until = s.until orelse
+            return .{ .key = "dur", .json = try self.durationJson(dur, at) };
+        switch (until) {
+            .literal => return .{ .key = "until", .json = try self.positionJson(end) },
+            .relation => |rel| {
+                const anchor = table.landmark(self.d, rel) orelse
+                    return .{ .key = "until", .json = try self.positionJson(end) };
+                const was = t.at +| t.dur;
+                const json = (try self.offsetJson(rel, was, end, anchor)) orelse return null;
+                return .{ .key = "until", .json = json };
+            },
+        }
+    }
+
+    /// The landmark table for a plan that moves things by `shift`: every
+    /// edge at the tick it will sit at once the plan has landed. The plan
+    /// sets the forms it names; everything written against them follows
+    /// (`settle`) — through the relations the plan leaves them with, a
+    /// retarget's rewrites included. Arena-owned.
+    fn afterOf(self: *Ctx, shift: Shift) Error!After {
+        const d = self.d;
+        const arena = self.arena;
+        const start = try arena.alloc(i64, d.sections.len);
+        const end = try arena.alloc(i64, d.sections.len);
+        const cue = try arena.alloc(i64, d.cues.len);
+        const section_moves = try arena.alloc(?Move, d.sections.len);
+        const cue_moves = try arena.alloc(?Move, d.cues.len);
+        for (d.sections, 0..) |s, i| {
+            section_moves[i] = try self.shifted(shift, sectionTarget(i, s));
+            start[i] = if (section_moves[i]) |m| m.to else s.at;
+            end[i] = s.at +| s.dur;
+        }
+        for (d.cues, 0..) |c, j| {
+            cue_moves[j] = try self.shifted(shift, cueTarget(j, c));
+            cue[j] = if (cue_moves[j]) |m| m.to else c.at;
+        }
+        var table = After{ .start = start, .end = end, .cue = cue };
+        try self.settle(&table, section_moves, cue_moves, shift);
+        return table;
+    }
+
+    /// Where `t` lands under `shift` and how long it is asked to be (null:
+    /// unchanged) — or null when the shift does not move it.
+    fn shifted(self: *Ctx, shift: Shift, t: Select.Target) Error!?Move {
+        return switch (shift) {
+            .batch => |moves| {
+                for (moves) |m| {
+                    const same = m.t.kind == t.kind and m.t.lane == t.lane and m.t.item == t.item;
+                    if (same) return m;
+                }
+                return null;
+            },
+            .stretch => |s| {
+                // Each call rounds on its own; what they round is
+                // `stretchTarget`'s to count, once, where it writes.
+                var rounded: u32 = 0;
+                const to = stretched(s.x, s.growth, t.at, &rounded);
+                const has_dur = t.kind == .section and self.keyText(t.span, "dur") != null;
+                const end = stretched(s.x, s.growth, t.at +| t.dur, &rounded);
+                return .{ .t = t, .to = to, .dur = if (has_dur) @max(0, end -| to) else null };
+            },
+            // A retarget moves no form: only the relations that position
+            // the landmarks change, and `relationUnder` says how.
+            .rewrites => null,
+        };
+    }
+
+    /// Settle every edge the plan does not set itself: a start or a cue
+    /// written on a landmark follows it, a `:dur` end follows its start,
+    /// and a relational `:until` follows its own landmark — sweep after
+    /// sweep until nothing moves. Bounded: each sweep settles every edge
+    /// whose landmark has settled, and a sweep that settles nothing ends
+    /// the loop, so every other sweep settles at least one node — two per
+    /// section and one per cue.
+    fn settle(
+        self: *Ctx,
+        table: *After,
+        sections: []const ?Move,
+        cues: []const ?Move,
+        shift: Shift,
+    ) Error!void {
+        const d = self.d;
+        var sweeps = 2 * d.sections.len + d.cues.len + 1;
+        while (sweeps > 0) : (sweeps -= 1) {
+            var moved = false;
+            for (d.sections, 0..) |s, i| {
+                if (s.at_rel) |at_rel| {
+                    const start = &table.start[i];
+                    const rel = relationUnder(shift, at_rel);
+                    if (sections[i] == null) moved = (try self.follow(start, rel, table)) or moved;
+                }
+                moved = (try self.settleEnd(i, s, table, sections[i], shift)) or moved;
+            }
+            for (d.cues, 0..) |c, j| {
+                const at_rel = c.at_rel orelse continue;
+                const rel = relationUnder(shift, at_rel);
+                if (cues[j] == null) moved = (try self.follow(&table.cue[j], rel, table)) or moved;
+            }
+            if (!moved) return;
+        }
+    }
+
+    /// One section's end under the plan: the length the plan asks of it,
+    /// else its start's (`:dur`), else its landmark's (a relational
+    /// `:until`); a literal `:until` is fixed and never moves here. True
+    /// when the end moved.
+    fn settleEnd(
+        self: *Ctx,
+        i: usize,
+        s: doc.Section,
+        table: *After,
+        m: ?Move,
+        shift: Shift,
+    ) Error!bool {
+        const end = &table.end[i];
+        if (m) |move| {
+            if (move.dur) |dur| {
+                // A `:until` end is the plan's to set only when the ask changes something.
+                const changes = s.until == null or move.to != s.at or dur != s.dur;
+                if (changes) return put(end, move.to +| dur);
+            }
+            if (s.until == null) return put(end, move.to +| s.dur);
+        } else if (s.until == null) {
+            return put(end, table.start[i] +| s.dur);
+        }
+        return switch (s.until.?) {
+            .literal => false,
+            .relation => |rel| try self.follow(end, relationUnder(shift, rel), table),
+        };
+    }
+
+    /// Put into `slot` the tick `rel` lands on from its landmark as the
+    /// table has it; true when that moved. A landing that fails leaves the
+    /// slot alone — `refuseStranded` says why before anything is written.
+    fn follow(self: *Ctx, slot: *i64, rel: doc.Relation, table: *const After) Error!bool {
+        const anchor = table.landmark(self.d, rel) orelse return false;
+        return switch (Relations.landFrom(self.map, rel.offset, anchor)) {
+            .tick => |tick| put(slot, tick),
+            .failed => false,
+        };
+    }
+
+    // ---- the relations the document holds ----
+
+    /// Every relation the document holds, each with the form it belongs
+    /// to (`Held`) — the ONE walk, and the order it answers in: the
+    /// landmarks (a section's start, then its end, then the cues), each
+    /// lane's content in turn, the placements, and last every formula
+    /// lane's origins. `retarget` asks it which relations the selection
+    /// reaches, `rename` which name a landmark, `remove` which would
+    /// outlive one, and `refuseStranded` — over the same walk — whether
+    /// each still lands.
+    ///
+    /// The timeline's lanes only: a phrase's lanes stay local and carry no
+    /// relation (`relation_invalid`), so there is none under them to find.
+    /// Arena-owned, like every table a plan is built from.
+    fn relations(self: *Ctx) Error![]const Held {
+        const d = self.d;
+        var out: std.ArrayList(Held) = .empty;
+        for (d.sections, 0..) |s, i| {
+            const item: u32 = @intCast(i);
+            if (s.at_rel) |rel| {
+                try self.hold(&out, rel, .{ .section = .{ .item = item, .end = false } });
+            }
+            if (s.until) |u| if (u == .relation) {
+                try self.hold(&out, u.relation, .{ .section = .{ .item = item, .end = true } });
+            };
+        }
+        for (d.cues, 0..) |c, j| {
+            if (c.at_rel) |rel| try self.hold(&out, rel, .{ .cue = @intCast(j) });
+        }
+        for (d.lanes, 0..) |lane, li| {
+            try self.holdAll(&out, "note", "notes", lane, @intCast(li));
+            try self.holdAll(&out, "keyframe", "keyframes", lane, @intCast(li));
+            try self.holdAll(&out, "clip", "clips", lane, @intCast(li));
+            try self.holdAll(&out, "event", "events", lane, @intCast(li));
+        }
+        for (d.places, 0..) |p, i| {
+            if (p.at_rel) |rel| try self.hold(&out, rel, .{ .place = @intCast(i) });
+        }
+        for (d.lanes, 0..) |lane, li| {
+            for (lane.origins, 0..) |origin, oi| {
+                const item: u32 = @intCast(oi);
+                const which: u32 = @intCast(li);
+                var owner = Owner{ .origin = .{ .lane = which, .item = item, .until = false } };
+                try self.hold(&out, origin.from, owner);
+                if (origin.until) |rel| {
+                    // The window's end is the same origin, on its other relation.
+                    owner.origin.until = true;
+                    try self.hold(&out, rel, owner);
+                }
+            }
+        }
+        return out.toOwnedSlice(self.arena);
+    }
+
+    fn hold(self: *Ctx, out: *std.ArrayList(Held), rel: doc.Relation, owner: Owner) Error!void {
+        try out.append(self.arena, .{ .rel = rel, .owner = owner });
+    }
+
+    /// Every relation among the `field` children of lane `li` that carry
+    /// one (`relations`' content pass, one kind at a time).
+    fn holdAll(
+        self: *Ctx,
+        out: *std.ArrayList(Held),
+        comptime tag: []const u8,
+        comptime field: []const u8,
+        lane: doc.Lane,
+        li: u32,
+    ) Error!void {
+        for (@field(lane, field), 0..) |item, i| {
+            const rel = item.at_rel orelse continue;
+            try self.hold(out, rel, @unionInit(Owner, tag, .{ .lane = li, .item = @intCast(i) }));
+        }
+    }
+
+    /// Refuse a plan that would leave a relation landing where the
+    /// document could not resolve it: a `(start … -14.5b)` whose landmark
+    /// the plan moves across a meter change, or past the ceiling. Only a
+    /// relation the plan leaves AS WRITTEN is asked — one whose form it
+    /// re-spells is checked when it is written — and only through its
+    /// landmark, which is the one thing about it the plan can change.
+    ///
+    /// A retarget is the case that needs the rule said that way: its
+    /// rewrites ARE relations left as written, offset and all, so each is
+    /// asked of the landmark it will name instead. And a formula lane's
+    /// origins are relations like any other — `(since (start wide 4b))`
+    /// is stranded by the same move that strands a keyframe — so every one
+    /// of those is asked too: the walk is the whole document's. A plan
+    /// already refused is not walked again: one refusal is the answer.
+    fn refuseStranded(self: *Ctx, table: *const After, shift: Shift) Error!void {
+        if (self.b.summary.refused) return;
+        for (try self.relations()) |h| {
+            const is_end = h.owner == .section and h.owner.section.end;
+            try self.checkKept(
+                relationUnder(shift, h.rel),
+                table,
+                shift,
+                heldTarget(self.d, h.owner),
+                is_end,
+            );
+        }
+    }
+
+    /// One relation the plan leaves as written — `rel` as the plan leaves
+    /// it. A relation the plan REWRITES (`shift`) is asked of the landmark
+    /// it will name; any other whose own form moves, or takes a length, is
+    /// re-spelled and checked there; and any other again can only newly
+    /// fail through its landmark. `t` is the form that carries the
+    /// relation, or null for an origin, which no plan re-spells: a formula
+    /// lane has no content targets, and its expression is the author's.
+    fn checkKept(
+        self: *Ctx,
+        rel: doc.Relation,
+        table: *const After,
+        shift: Shift,
+        t: ?Select.Target,
+        is_end: bool,
+    ) Error!void {
+        if (self.b.summary.refused) return;
+        const rewritten = switch (shift) {
+            .rewrites => |list| rewriteOf(list, rel) != null,
+            else => false,
+        };
+        if (!rewritten) {
+            if (t) |form| {
+                if (try self.shifted(shift, form)) |m| {
+                    const respelled = if (is_end) asksLength(m, form) else m.to != form.at;
+                    if (respelled) return;
+                }
+            }
+            const now = landmarkNow(self.d, rel) orelse return;
+            if (table.landmark(self.d, rel) == now) return;
+        }
+        const then = table.landmark(self.d, rel) orelse return;
+        switch (Relations.landFrom(self.map, rel.offset, then)) {
+            .tick => {},
+            .failed => |why| try self.refuseLanding(why, rel, loaderToken(rel, why)),
+        }
+    }
+
+    /// Refuse a plan that would close a section before it opens — its
+    /// start moved past an end that stays, or its end followed a landmark
+    /// back past its start — with the loader's own code at the `:until`
+    /// token, where the loader says it. A section the plan leaves alone is
+    /// not its business, however it loaded; a `:dur` end follows its start
+    /// and is never the one to reverse.
+    fn refuseReversed(self: *Ctx, table: *const After) Error!void {
+        for (self.d.sections, 0..) |s, i| {
+            const start_moved = table.start[i] != s.at;
+            const end_moved = table.end[i] != s.at +| s.dur;
+            if (!start_moved and !end_moved) continue;
+            if (table.end[i] >= table.start[i]) continue;
+            try self.b.refuse(
+                .bounds_reversed,
+                self.untilSpan(s),
+                "section {s} would close at tick {d}, before it opens at tick {d}",
+                .{ s.name, table.end[i], table.start[i] },
+            );
+            return;
+        }
+    }
+
+    /// Where a `bounds_reversed` on section `i` points: its `:until`
+    /// token — a literal's own or a relation's whole form — or the
+    /// section's form when a `:dur` closes it.
+    fn untilSpan(self: *Ctx, s: doc.Section) Diag.Span {
+        const until = s.until orelse return s.span;
+        return switch (until) {
+            .literal => self.keySpan(s.span, "until") orelse s.span,
+            .relation => |rel| rel.span,
+        };
+    }
+
     fn revalue(self: *Ctx, x: Op.Revalue) Error!void {
         var r = (try self.targets(x.sel)) orelse return;
         defer r.deinit();
+        if (onlyPlaces(r.targets)) {
+            return self.refusePlaces(r.targets, "has no :value of its own", .{});
+        }
         var out: value.Buf = .empty;
         defer out.deinit(self.gpa);
         const written = value.components(self.gpa, &out, x.value, x.ncomp);
@@ -1012,6 +1760,9 @@ const Ctx = struct {
     fn ease(self: *Ctx, x: Op.Ease) Error!void {
         var r = (try self.targets(x.sel)) orelse return;
         defer r.deinit();
+        if (onlyPlaces(r.targets)) {
+            return self.refusePlaces(r.targets, "has no :ease of its own", .{});
+        }
         var out: value.Buf = .empty;
         defer out.deinit(self.gpa);
         if (!try value.source(self.gpa, &out, x.ease)) {
@@ -1030,9 +1781,24 @@ const Ctx = struct {
         }
     }
 
+    /// `resize` moves an END — a note's, a clip's window, a section's
+    /// through the closing it was written with — or sets a clip's and a
+    /// placement's `:repeat`. A section's end is a landmark, so the plan
+    /// is checked against where every edge will sit once it has landed:
+    /// an `(end …)` written on the resized section must still land there.
     fn resize(self: *Ctx, x: Op.Resize) Error!void {
         var r = (try self.targets(x.sel)) orelse return;
         defer r.deinit();
+        const dur = x.dur;
+        if (dur != null and onlyPlaces(r.targets)) {
+            return self.refusePlaces(
+                r.targets,
+                "has no :dur of its own (its length is its phrase's :length times :repeat; " ++
+                    "resize :repeat)",
+                .{},
+            );
+        }
+
         // A note made longer reaches the next one on its key — one the
         // document holds, or one this same plan is lengthening — and two
         // notes on one key in one lane cannot overlap (the document's
@@ -1041,37 +1807,41 @@ const Ctx = struct {
         // `refuseOverlaps` was written for, so it is refused there as a
         // move would be rather than written and complained about on
         // reload.
-        if (x.dur) |dur| {
-            var grown: std.ArrayList(Move) = .empty;
-            defer grown.deinit(self.gpa);
+        var ends: std.ArrayList(Move) = .empty;
+        defer ends.deinit(self.gpa);
+        if (dur) |d| {
             for (r.targets) |t| {
-                if (t.kind != .note) continue;
-                try grown.append(self.gpa, .{ .t = t, .to = t.at, .dur = @max(0, dur) });
+                if (t.kind == .note or t.kind == .section) {
+                    try ends.append(self.gpa, .{ .t = t, .to = t.at, .dur = @max(0, d) });
+                }
             }
-            if (try self.refuseOverlaps(grown.items)) return;
+            if (try self.refuseOverlaps(ends.items)) return;
+        }
+
+        const table = try self.afterOf(.{ .batch = ends.items });
+        if (ends.items.len > 0) {
+            try self.refuseStranded(&table, .{ .batch = ends.items });
+            try self.refuseReversed(&table);
+            if (self.b.summary.refused) return;
         }
         for (r.targets) |t| {
             const w = (try self.where(t.span)) orelse return;
             switch (t.kind) {
-                .note, .section => {
-                    const dur = x.dur orelse continue;
-                    try self.b.setKeyword(w.site, "dur", try self.durationJson(@max(0, dur), t.at));
+                .note => {
+                    const d = dur orelse continue;
+                    try self.b.setKeyword(w.site, "dur", try self.durationJson(@max(0, d), t.at));
                 },
-                .clip => {
-                    if (x.repeat) |rep| try self.b.setKeyword(
-                        w.site,
-                        "repeat",
-                        try self.intJson(rep),
-                    );
-                    // A clip's own length is its playback window, which
-                    // is what `:dur` means for the one form that spells
-                    // it with another key.
-                    if (x.dur) |dur| try self.b.setKeyword(
-                        w.site,
-                        "length",
-                        try self.durationJson(@max(0, dur), t.at),
-                    );
+                .section => try self.resizeSection(t, w.site, dur, &table),
+                .place => {
+                    // A placement's length is its phrase's `:length` times
+                    // `:repeat`, so the count is what a resize writes — and
+                    // a count it already has is no edit. Writing `:repeat 1`
+                    // back keeps the key rather than taking it off.
+                    const rep = x.repeat orelse continue;
+                    if (rep == self.d.places[t.item].repeat) continue;
+                    try self.b.setKeyword(w.site, "repeat", try self.intJson(rep));
                 },
+                .clip => try self.resizeClip(t, w.site, x),
                 // A keyframe and a cue are points: there is no end to
                 // move.
                 .keyframe, .cue => {},
@@ -1079,9 +1849,61 @@ const Ctx = struct {
         }
     }
 
+    /// A clip's `:repeat`, and its own `:length` — its playback window,
+    /// which is what `:dur` means for the one form that spells it with
+    /// another key.
+    fn resizeClip(self: *Ctx, t: Select.Target, site: locate.Site, x: Op.Resize) Error!void {
+        if (x.repeat) |rep| try self.b.setKeyword(site, "repeat", try self.intJson(rep));
+        const d = x.dur orelse return;
+        try self.b.setKeyword(site, "length", try self.durationJson(@max(0, d), t.at));
+    }
+
+    /// A section's end put at `at + dur`, through the closing it was
+    /// written with (`endWrite`). A `:until` section asked for the length
+    /// it already has is left alone: its end did not move, and re-spelling
+    /// the author's `12b` as the printer's `12q` is an edit nobody made.
+    fn resizeSection(
+        self: *Ctx,
+        t: Select.Target,
+        site: locate.Site,
+        dur: ?i64,
+        table: *const After,
+    ) Error!void {
+        const d = dur orelse return;
+        const length = @max(0, d);
+        const fixed = self.d.sections[t.item].until != null;
+        if (fixed and length == t.dur) return;
+        const write = (try self.endWrite(t, t.at, length, table)) orelse return;
+        try self.b.setKeyword(site, write.key, write.json.?);
+    }
+
+    /// An operation about a kind a placement is not, asked over
+    /// placements and nothing else: there is nothing here for it, which is
+    /// `edit_range_empty` as an empty selection is, and `why` completes
+    /// "a placement convenes a phrase and …" with what it lacks. In a
+    /// MIXED selection the placements are skipped instead, as a keyframe
+    /// is by a `resize` that writes `:dur`.
+    fn refusePlaces(
+        self: *Ctx,
+        selected: []const Select.Target,
+        comptime why: []const u8,
+        args: anytype,
+    ) Error!void {
+        try self.b.refuse(
+            .edit_range_empty,
+            selected[0].span,
+            "a placement convenes a phrase and " ++ why ++ "; edit the phrase's own lanes, " ++
+                "or select what does",
+            args,
+        );
+    }
+
     fn velocity(self: *Ctx, x: Op.Velocity) Error!void {
         var r = (try self.targets(x.sel)) orelse return;
         defer r.deinit();
+        if (onlyPlaces(r.targets)) {
+            return self.refusePlaces(r.targets, "has no :velocity of its own", .{});
+        }
         for (r.targets) |t| {
             if (t.kind != .note) continue;
             const w = (try self.where(t.span)) orelse return;
@@ -1092,6 +1914,9 @@ const Ctx = struct {
     fn transpose(self: *Ctx, x: Op.Transpose) Error!void {
         var r = (try self.targets(x.sel)) orelse return;
         defer r.deinit();
+        if (onlyPlaces(r.targets)) {
+            return self.refusePlaces(r.targets, "has no note or clip to transpose", .{});
+        }
         var clamped: u32 = 0;
         for (r.targets) |t| {
             const w = (try self.where(t.span)) orelse return;
@@ -1185,6 +2010,9 @@ const Ctx = struct {
     fn split(self: *Ctx, x: Op.Split) Error!void {
         var r = (try self.targets(x.sel)) orelse return;
         defer r.deinit();
+        if (onlyPlaces(r.targets)) {
+            return self.refusePlaces(r.targets, "has no window to split", .{});
+        }
 
         var made: u32 = 0;
         var lane: ?u32 = null;
@@ -1241,6 +2069,9 @@ const Ctx = struct {
     fn merge(self: *Ctx, x: Op.Merge) Error!void {
         var r = (try self.targets(x.sel)) orelse return;
         defer r.deinit();
+        if (onlyPlaces(r.targets)) {
+            return self.refusePlaces(r.targets, "has no window to merge", .{});
+        }
 
         var left: ?Select.Target = null;
         var right: ?Select.Target = null;
@@ -1307,6 +2138,16 @@ const Ctx = struct {
     fn duplicate(self: *Ctx, x: Op.Duplicate) Error!void {
         var r = (try self.targets(x.sel)) orelse return;
         defer r.deinit();
+        // A second placement of one phrase gives every target its binds
+        // write a second writer, which the loader refuses.
+        if (onlyPlaces(r.targets)) {
+            return self.refusePlaces(
+                r.targets,
+                "is not copied: a second placement of one phrase gives each of its binds' " ++
+                    "targets a second writer",
+                .{},
+            );
+        }
 
         // The lane the simulation below is following, and the positions
         // its children will have once every insert has landed: an insert
@@ -1314,10 +2155,16 @@ const Ctx = struct {
         var lane: ?u32 = null;
         var sim: std.ArrayList(i64) = .empty;
         defer sim.deinit(self.gpa);
+        // A copy is positioned as its original was — on the same landmark,
+        // when it was written on one — so its `:at` is measured against the
+        // landmarks of the document as it stands.
+        const table = try self.afterOf(.{ .rewrites = &.{} });
 
         for (r.targets) |t| {
+            // In a mixed selection the placements are skipped, not copied.
+            if (t.kind == .place) continue;
             const to = @max(0, if (x.delta) |delta| t.at +| delta else (x.to orelse t.at));
-            const json = (try self.copyJson(t, to)) orelse return;
+            const json = (try self.copyJson(t, to, &table)) orelse return;
             const li = t.lane orelse {
                 // A section or a cue is a root, and a copy of one goes
                 // where a new one would.
@@ -1346,7 +2193,16 @@ const Ctx = struct {
     /// has to follow the new anchor. Null after a refusal — a copy is a
     /// NEW note, so it overlaps its own original too, and nothing is
     /// ignored in that check. Arena-owned.
-    fn copyJson(self: *Ctx, t: Select.Target, to: i64) Error!?[]const u8 {
+    ///
+    /// The `:at` is the relation the position was WRITTEN as when it was
+    /// one — the SAME landmark, with the offset that is the copy's
+    /// displacement (`atJson`, a move's rule) — and a literal only when
+    /// the original's was. A copy flattened to a literal would be left
+    /// behind by the landmark's next move while everything around it
+    /// followed; and a copy whose offset cannot land is refused here as a
+    /// move's would be. `table` is the landmark table of the document as
+    /// it stands.
+    fn copyJson(self: *Ctx, t: Select.Target, to: i64, table: *const After) Error!?[]const u8 {
         if (t.kind == .note) {
             if (self.overlapping(t.lane.?, t.key.?, to, t.dur, null)) |span| {
                 try self.b.refuse(
@@ -1364,7 +2220,11 @@ const Ctx = struct {
         };
         var overrides: std.ArrayList(value.Override) = .empty;
         defer overrides.deinit(self.gpa);
-        try overrides.append(self.gpa, .{ .key = "at", .json = try self.positionJson(to) });
+        // Null when the relation already lands there — a copy of a form
+        // onto its own position, which needs no `:at` of its own.
+        if (try self.atJson(t, to, table)) |at| {
+            try overrides.append(self.gpa, .{ .key = "at", .json = at });
+        }
         for (duration_keys) |key| {
             if (try self.driftJson(t, key, to)) |json| {
                 try overrides.append(self.gpa, .{ .key = key, .json = json });
@@ -1410,9 +2270,15 @@ const Ctx = struct {
         self.b.summary.targets = @intCast(r.targets.len);
 
         var inexact: u32 = 0;
+        const shift: Shift = .{ .stretch = .{ .x = x, .growth = growth.ticks } };
+        const table = try self.afterOf(shift);
         for (r.targets) |t| {
-            if (!try self.stretchTarget(x, growth.ticks, t, &inexact)) return;
+            if (!try self.stretchTarget(x, growth.ticks, t, &inexact, &table)) return;
         }
+        // A section dragged past its own `:until`, or an `(end …)` the
+        // mapping pushes off the grid: refused as a retime's would be.
+        try self.refuseReversed(&table);
+        try self.refuseStranded(&table, shift);
 
         if (inexact > 0 or growth.rounded) {
             self.b.summary.inexact = inexact;
@@ -1467,7 +2333,8 @@ const Ctx = struct {
         return .{ .ticks = grown -| span, .rounded = rounded > 0 };
     }
 
-    /// One target under the stretch: its `:at` through the mapping, and
+    /// One target under the stretch: its `:at` through the mapping — a
+    /// relation's offset when the position was written on a landmark — and
     /// its duration as the distance between its two mapped ends, each
     /// written only when it changes — or re-spelled when only its anchor
     /// moved (`1bar` from a bar line is not `1bar` from a quarter note
@@ -1479,6 +2346,7 @@ const Ctx = struct {
         growth: i64,
         t: Select.Target,
         inexact: *u32,
+        table: *const After,
     ) Error!bool {
         const to = stretched(x, growth, t.at, inexact);
         if (to > Grid.MAX_TICK or to < 0) {
@@ -1491,15 +2359,22 @@ const Ctx = struct {
             return false;
         }
         const w = (try self.where(t.span)) orelse return false;
-        if (to != t.at) try self.b.setKeyword(w.site, "at", try self.positionJson(to));
+        if (to != t.at) {
+            // A position written on a landmark keeps the landmark: the
+            // mapping moves its offset, as a retime's would.
+            const at = try self.atJson(t, to, table);
+            if (at == null and self.b.summary.refused) return false;
+            if (at) |json| try self.b.setKeyword(w.site, "at", json);
+        }
 
         const key: []const u8 = switch (t.kind) {
             .note, .section => "dur",
             // A window the document does not spell is the phrase's
             // length times `:repeat`, and writing it out would fix a
-            // number the document deliberately left to the phrase.
+            // number the document deliberately left to the phrase — a
+            // placement's the same, so the mapping scales neither.
             .clip => "length",
-            .keyframe, .cue => return true,
+            .keyframe, .cue, .place => return true,
         };
         if (self.keyText(t.span, key) == null) return true;
         const dur = stretched(x, growth, t.at +| t.dur, inexact) - to;
@@ -1849,17 +2724,24 @@ const Ctx = struct {
 
     // ---- names ----
 
-    /// One `set_keyword` a rename wants, before they are put in document
-    /// order.
-    const Write = struct { site: locate.Site, key: []const u8, json: []const u8 };
+    /// One in-place edit a rename or a retarget wants, before they are put
+    /// in document order: `set_keyword` of `key` on the form at `site` —
+    /// or, for a null `key`, a `replace` of the landmark TOKEN at `site`
+    /// (`tokenSwaps`).
+    const Write = struct { site: locate.Site, key: ?[]const u8, json: []const u8 };
 
-    /// A name, on the form that owns it and on every cross-ref to it.
+    /// A name, on the form that owns it and on every cross-reference to it
+    /// — a landmark's relations included, each a `replace` of its
+    /// landmark token wherever the author wrote it (`tokenSwaps`). A name
+    /// another form already holds is refused first (`refuseNameTaken`).
     fn rename(self: *Ctx, x: Op.Rename) Error!void {
+        if (try self.refuseNameTaken(x)) return;
         var writes: std.ArrayList(Write) = .empty;
         const to = try self.symbolJson(x.to);
         const collected = switch (x.what) {
             .lane => try self.renameLane(&writes, x.from, to),
-            .section => try self.renameSection(&writes, x.from, to),
+            .section => try self.renameDeclared(&writes, false, x.from, to),
+            .cue => try self.renameDeclared(&writes, true, x.from, to),
             .phrase => try self.renamePhrase(&writes, x.from, to),
             .target => try self.renameTarget(&writes, x.from, to),
             .anchor => try self.renameAnchor(&writes, x.from, to),
@@ -1878,12 +2760,156 @@ const Ctx = struct {
         // Document order: a rename touches forms all over a document and
         // the order it touches them in is the document's own.
         std.sort.insertion(Write, writes.items, {}, byDocumentOrder);
-        for (writes.items) |w| try self.b.setKeyword(w.site, w.key, w.json);
+        for (writes.items) |w| {
+            if (w.key) |key| {
+                try self.b.setKeyword(w.site, key, w.json);
+            } else {
+                try self.b.replace(w.site, w.json);
+            }
+        }
     }
 
-    /// The writes a lane rename comes to: its `:name`, and the `:name`
-    /// of the phrase lane each of its clips places — a clip places the
-    /// phrase's lane of the SAME name, so those follow it. False after
+    /// One `set_keyword` on the form whose span is `span`. False after a
+    /// refusal.
+    fn writeKey(
+        self: *Ctx,
+        out: *std.ArrayList(Write),
+        span: Diag.Span,
+        key: []const u8,
+        json: []const u8,
+    ) Error!bool {
+        const w = (try self.where(span)) orelse return false;
+        try out.append(self.arena, .{ .site = w.site, .key = key, .json = json });
+        return true;
+    }
+
+    /// The `:name` of every section called `from` — or the `:id` of every
+    /// cue, which is what an `(at-cue …)` lands on — and the landmark
+    /// token of every relation naming it, wherever the author wrote it: a
+    /// section's `:until`, a keyframe's `:at`, a formula lane's `:expr`. A
+    /// cue's display `:name` is prose and is not touched, and a cue with
+    /// no `:id` is no landmark to name. False after a refusal.
+    fn renameDeclared(
+        self: *Ctx,
+        writes: *std.ArrayList(Write),
+        comptime cue: bool,
+        from: []const u8,
+        to: []const u8,
+    ) Error!bool {
+        const forms = if (cue) self.d.cues else self.d.sections;
+        for (forms) |form| {
+            const name = if (cue) (form.id orelse continue) else form.name;
+            if (!std.mem.eql(u8, name, from)) continue;
+            if (!try self.writeKey(writes, form.span, if (cue) "id" else "name", to)) return false;
+        }
+        const named = try self.naming(try self.relations(), cue, from);
+        return self.tokenSwaps(writes, named, to);
+    }
+
+    /// Every relation in the document naming `name` — a cue's `:id` when
+    /// `cue`, else a section's `:name` on either of its two edges.
+    /// Arena-owned.
+    fn naming(
+        self: *Ctx,
+        held: []const Held,
+        cue: bool,
+        name: []const u8,
+    ) Error![]const doc.Relation {
+        var out: std.ArrayList(doc.Relation) = .empty;
+        for (held) |h| {
+            if (h.rel.edge.namesCue() != cue) continue;
+            if (!std.mem.eql(u8, h.rel.target, name)) continue;
+            try out.append(self.arena, h.rel);
+        }
+        return out.toOwnedSlice(self.arena);
+    }
+
+    /// The landmark token of each relation in `rels` replaced by `json`:
+    /// one `replace` at the token's own address, so the relation keeps its
+    /// layout, the expression around an origin keeps every byte, and a
+    /// comment inside it survives. `rels` is the document's own relations
+    /// or the ones a retarget re-points — the one write a `retarget` and a
+    /// landmark's `rename` make. False after a refusal.
+    fn tokenSwaps(
+        self: *Ctx,
+        out: *std.ArrayList(Write),
+        rels: anytype,
+        json: []const u8,
+    ) Error!bool {
+        for (rels) |r| {
+            const rel = if (@TypeOf(r) == Rewrite) r.rel else r;
+            const site = (try self.siteOf(rel.target_span)) orelse {
+                try self.refuseUnaddressable(rel.target_span);
+                return false;
+            };
+            try out.append(self.arena, .{ .site = site, .key = null, .json = json });
+        }
+        return true;
+    }
+
+    /// A name another form already holds is not this rename's to give.
+    /// Asked only where the loader makes a name unique: a section's
+    /// `:name` and a cue's `:id` — the landmark every relation of its edge
+    /// resolves to (`duplicate_cross_ref_target`) — a timeline lane's
+    /// `:name` (`lane_duplicate`), one phrase's lanes among themselves,
+    /// which its binds resolve by, a phrase's `:name` and an anchor's
+    /// `:id` (cross-ref targets), and a section against a pass-through
+    /// scene (`scene_duplicate`). A lane's `:target` is not unique — two
+    /// lanes may drive one — and is not asked.
+    ///
+    /// Renaming a form to the name it holds is the no-op it always was.
+    /// Refused at the form that holds the taken name. True once refused.
+    fn refuseNameTaken(self: *Ctx, x: Op.Rename) Error!bool {
+        if (std.mem.eql(u8, x.from, x.to)) return false;
+        const d = self.d;
+        switch (x.what) {
+            .section => {
+                if (sectionNamed(d, x.to)) |i| {
+                    return self.nameTaken(d.sections[i].span, section_taken, .{x.to});
+                }
+                for (d.passthrough) |p| {
+                    if (!std.mem.eql(u8, p.head, "scene")) continue;
+                    const scene = doc.checks.sceneName(p.text) orelse continue;
+                    if (std.mem.eql(u8, scene, x.to)) {
+                        return self.nameTaken(p.span, scene_taken, .{x.to});
+                    }
+                }
+            },
+            .cue => if (cueWithId(d, x.to)) |j| {
+                return self.nameTaken(d.cues[j].span, cue_taken, .{x.to});
+            },
+            .lane => {
+                if (self.laneByName(x.to)) |li| {
+                    return self.nameTaken(d.lanes[li].span, lane_taken, .{x.to});
+                }
+                for (d.phrases) |p| {
+                    const inner = phraseLane(p, x.to) orelse continue;
+                    if (phraseLane(p, x.from) == null) continue;
+                    return self.nameTaken(inner.span, phrase_lane_taken, .{ p.name, x.to });
+                }
+            },
+            .phrase => if (d.phraseByName(x.to)) |p| {
+                return self.nameTaken(p.span, phrase_taken, .{x.to});
+            },
+            .anchor => if (d.anchorById(x.to)) |a| {
+                return self.nameTaken(a.span, anchor_taken, .{x.to});
+            },
+            .target => {},
+        }
+        return false;
+    }
+
+    /// `edit_name_taken` at `span`, saying `why` about the taken name.
+    fn nameTaken(self: *Ctx, span: Diag.Span, comptime why: []const u8, args: anytype) Error!bool {
+        try self.b.refuse(.edit_name_taken, span, why, args);
+        return true;
+    }
+
+    /// The writes a lane rename comes to: the `:name` of every lane called
+    /// `from` — the timeline's, and a phrase's, which the `(bind :lane …)`
+    /// of a placement placing that phrase resolves by — and the `:lane` of
+    /// every bind naming it. A clip places the phrase's lane of the SAME
+    /// name, so a name is one lane everywhere it is declared. False after
     /// a refusal.
     fn renameLane(
         self: *Ctx,
@@ -1893,37 +2919,23 @@ const Ctx = struct {
     ) Error!bool {
         for (self.d.lanes) |lane| {
             if (!std.mem.eql(u8, lane.name, from)) continue;
-            const w = (try self.where(lane.span)) orelse return false;
-            try writes.append(self.arena, .{ .site = w.site, .key = "name", .json = to });
-            for (lane.clips) |clip| {
-                const phrase = self.d.phraseByName(clip.phrase) orelse continue;
-                for (phrase.lanes) |inner| {
-                    if (!std.mem.eql(u8, inner.name, from)) continue;
-                    const iw = (try self.where(inner.span)) orelse return false;
-                    try writes.append(self.arena, .{ .site = iw.site, .key = "name", .json = to });
-                }
+            if (!try self.writeKey(writes, lane.span, "name", to)) return false;
+        }
+        for (self.d.phrases) |phrase| {
+            const inner = phraseLane(phrase, from) orelse continue;
+            if (!try self.writeKey(writes, inner.span, "name", to)) return false;
+        }
+        for (self.d.places) |place| {
+            for (place.binds) |one| {
+                if (!std.mem.eql(u8, one.lane, from)) continue;
+                if (!try self.writeKey(writes, one.span, "lane", to)) return false;
             }
         }
         return true;
     }
 
-    /// The `:name` of every section called `from`. False after a refusal.
-    fn renameSection(
-        self: *Ctx,
-        writes: *std.ArrayList(Write),
-        from: []const u8,
-        to: []const u8,
-    ) Error!bool {
-        for (self.d.sections) |s| {
-            if (!std.mem.eql(u8, s.name, from)) continue;
-            const w = (try self.where(s.span)) orelse return false;
-            try writes.append(self.arena, .{ .site = w.site, .key = "name", .json = to });
-        }
-        return true;
-    }
-
-    /// The phrase's `:name`, and the `:phrase` of every clip that places
-    /// it. False after a refusal.
+    /// The phrase's `:name`, the `:phrase` of every clip that plays it and
+    /// of every placement that convenes it. False after a refusal.
     fn renamePhrase(
         self: *Ctx,
         writes: *std.ArrayList(Write),
@@ -1932,22 +2944,25 @@ const Ctx = struct {
     ) Error!bool {
         for (self.d.phrases) |p| {
             if (!std.mem.eql(u8, p.name, from)) continue;
-            const w = (try self.where(p.span)) orelse return false;
-            try writes.append(self.arena, .{ .site = w.site, .key = "name", .json = to });
+            if (!try self.writeKey(writes, p.span, "name", to)) return false;
         }
         for (self.d.lanes) |lane| {
             for (lane.clips) |clip| {
                 if (!std.mem.eql(u8, clip.phrase, from)) continue;
-                const w = (try self.where(clip.span)) orelse return false;
-                try writes.append(self.arena, .{ .site = w.site, .key = "phrase", .json = to });
+                if (!try self.writeKey(writes, clip.span, "phrase", to)) return false;
             }
+        }
+        for (self.d.places) |place| {
+            if (!std.mem.eql(u8, place.phrase, from)) continue;
+            if (!try self.writeKey(writes, place.span, "phrase", to)) return false;
         }
         return true;
     }
 
-    /// The `:target` of every lane that names `from`. A pacer form that
-    /// declares this name is not ours to edit, and renaming only our
-    /// half would break the pair: refused, false.
+    /// The `:target` of every lane that names `from`, and of every bind
+    /// that sends a phrase lane to it. A pacer form that declares this
+    /// name is not ours to edit, and renaming only our half would break
+    /// the pair: refused, false.
     fn renameTarget(
         self: *Ctx,
         writes: *std.ArrayList(Write),
@@ -1966,15 +2981,20 @@ const Ctx = struct {
         }
         for (self.d.lanes) |lane| {
             if (!std.mem.eql(u8, lane.target, from)) continue;
-            const w = (try self.where(lane.span)) orelse return false;
-            try writes.append(self.arena, .{ .site = w.site, .key = "target", .json = to });
+            if (!try self.writeKey(writes, lane.span, "target", to)) return false;
+        }
+        for (self.d.places) |place| {
+            for (place.binds) |one| {
+                if (!std.mem.eql(u8, one.target, from)) continue;
+                if (!try self.writeKey(writes, one.span, "target", to)) return false;
+            }
         }
         return true;
     }
 
     /// The anchor's `:id`, the `(timeline …)`'s `:conductor` when it
-    /// names it, and the `:from` of every lane bound to it. False after
-    /// a refusal.
+    /// names it, and the `:from` of every lane bound to it. False after a
+    /// refusal.
     fn renameAnchor(
         self: *Ctx,
         writes: *std.ArrayList(Write),
@@ -1983,8 +3003,7 @@ const Ctx = struct {
     ) Error!bool {
         for (self.d.anchors) |anchor| {
             if (!std.mem.eql(u8, anchor.id, from)) continue;
-            const w = (try self.where(anchor.span)) orelse return false;
-            try writes.append(self.arena, .{ .site = w.site, .key = "id", .json = to });
+            if (!try self.writeKey(writes, anchor.span, "id", to)) return false;
         }
         if (self.d.conductor) |cond| {
             if (std.mem.eql(u8, cond, from)) {
@@ -1997,8 +3016,7 @@ const Ctx = struct {
         for (self.d.lanes) |lane| {
             const binding = lane.binding orelse continue;
             if (!std.mem.eql(u8, binding.anchor, from)) continue;
-            const w = (try self.where(lane.span)) orelse return false;
-            try writes.append(self.arena, .{ .site = w.site, .key = "from", .json = to });
+            if (!try self.writeKey(writes, lane.span, "from", to)) return false;
         }
         return true;
     }
@@ -2032,11 +3050,472 @@ const Ctx = struct {
         return null;
     }
 
+    // ---- declarations moved ----
+
+    /// `reorder`: move a `(section …)` declaration to another place among
+    /// the document's roots — directly after, or directly before, the
+    /// section named.
+    ///
+    /// One plan, the two actions a move is: `remove_root` at the index the
+    /// root holds now, and `insert_root` of the root's own value at the
+    /// slot the removal leaves for it (`apply` runs the removals before
+    /// the inserts, so an insert's index is a slot in the list the removal
+    /// leaves behind). Nothing about the document's resolution depends on
+    /// where a declaration stands — a relation may name a landmark
+    /// declared later — so every position is exactly what it was; the
+    /// order is the one the author reads, and the one the exporter prints
+    /// the scenes in.
+    ///
+    /// Already in that place is `edit_range_empty`, and a name no section
+    /// holds is said as a rename says it. The layout is the two actions'
+    /// own: the run that led the root — its newlines, the blank line —
+    /// goes with the removal, and the root takes the run that led the one
+    /// it now stands in front of. The root travels as its VALUE, which
+    /// carries no comments (`value.node`), so a comment inside it, or in
+    /// the run that led it, is lost — and said: `edit_trivia_lost`, a
+    /// warning, the move going through. The same warning says the other
+    /// side of that splice: a comment leading the root the moved one lands
+    /// in front of comes to introduce the moved declaration
+    /// (`landsUnderComment`).
+    fn reorder(self: *Ctx, x: Op.Reorder) Error!void {
+        const d = self.d;
+        const moved = sectionNamed(d, x.name) orelse return self.refuseNoSection(x.name);
+        const span = d.sections[moved].span;
+        if (x.after == null and x.before == null) {
+            try self.b.refuse(
+                .edit_range_empty,
+                span,
+                "a section moves directly after or before another one; neither was named",
+                .{},
+            );
+            return;
+        }
+        const other = x.after orelse x.before.?;
+        const pivot = sectionNamed(d, other) orelse return self.refuseNoSection(other);
+        const old = (try self.where(span)) orelse return;
+        const at = (try self.where(d.sections[pivot].span)) orelse return;
+        // A section is a root, so its slot is its index among the roots.
+        if (old.parent != null or at.parent != null) return self.refuseUnaddressable(span);
+
+        // Counted in `i64`: the slot below the first root is `0 - 1`.
+        const o: i64 = old.slot;
+        const p: i64 = at.slot;
+        const before = x.before != null;
+        // It already follows the pivot, or already precedes it — or IS it.
+        const there = if (before) p == o + 1 or p == o else p == o - 1 or p == o;
+        if (there) {
+            try self.b.refuse(.edit_range_empty, span, "it is already there", .{});
+            return;
+        }
+        // Where the pivot stands once the moved root is gone, then the
+        // slot after it or before it.
+        const kept = if (p > o) p - 1 else p;
+        const slot: i64 = if (before) kept else kept + 1;
+
+        const node = self.nodeOf(span) orelse return self.refuseUnaddressable(span);
+        var out: value.Buf = .empty;
+        defer out.deinit(self.gpa);
+        const copied = value.node(self.gpa, &out, self.tree, node);
+        if (!try self.spelled(copied, span)) return;
+        self.b.summary.targets = 1;
+        try self.b.removeRoot(old.slot);
+        try self.b.insertRoot(@intCast(slot), try self.arena.dupe(u8, out.items));
+        if (self.losesTrivia(old.slot, span)) {
+            try self.b.note(
+                .edit_trivia_lost,
+                .warning,
+                span,
+                "(section :name {s}) moves as its value, which carries no comment: one inside " ++
+                    "it, or on the lines that lead it, is lost",
+                .{x.name},
+            );
+        }
+        // The other side of the splice: the root lands after the run that
+        // led the one in front of which it lands, and a comment in that run
+        // is handed to it.
+        if (self.landsUnderComment(old.slot, at.slot, before)) |landing| {
+            try self.b.note(
+                .edit_trivia_lost,
+                .warning,
+                span,
+                "(section :name {s}) comes to stand under the comment that led {s}: a moved " ++
+                    "root takes the lines above the one it lands in front of",
+                .{ x.name, try self.rootNamed(landing) },
+            );
+        }
+    }
+
+    /// The root a moved root comes to stand UNDER: the one it lands in
+    /// front of, when a comment leads that one — which the splice hands to
+    /// the moved root, so the comment comes to introduce it. That root is
+    /// the pivot for `before` and the one after the pivot for `after`,
+    /// counted in the list as it stands; a root appended last lands in
+    /// front of none. `moved` is never it: a root already there is refused
+    /// before this is asked.
+    fn landsUnderComment(self: *Ctx, moved: u32, pivot: u32, before: bool) ?u32 {
+        if (!before and pivot + 1 >= self.tree.root.len) return null;
+        const landing = if (before) pivot else pivot + 1;
+        if (landing == moved) return null;
+        const span = self.tree.spanOf(self.tree.root[landing]);
+        const above = if (landing > 0) self.tree.spanOf(self.tree.root[landing - 1]).end else 0;
+        return if (hasComment(self.tree.source[above..span.start])) landing else null;
+    }
+
+    /// A root as a message names it: the section it declares, or "the next
+    /// root" for a form that is not one. Arena-owned.
+    fn rootNamed(self: *Ctx, root: u32) Error![]const u8 {
+        const span = self.tree.spanOf(self.tree.root[root]);
+        for (self.d.sections) |s| {
+            if (s.span.start != span.start or s.span.end != span.end) continue;
+            return try std.fmt.allocPrint(self.arena, "(section :name {s})", .{s.name});
+        }
+        return "the next root";
+    }
+
+    /// The refusal of every operation that names a section by `:name` —
+    /// `reorder`'s `name`, `after` and `before` alike — when none holds it.
+    fn refuseNoSection(self: *Ctx, name: []const u8) Error!void {
+        try self.b.refuse(
+            .edit_range_empty,
+            .{ .start = 0, .end = 0 },
+            "nothing in this document is a section named {s}",
+            .{name},
+        );
+    }
+
+    /// Whether moving root `root` would lose a comment: one inside the
+    /// form, or in the run that leads it — from the previous root's end,
+    /// or the start of the document — which `remove_root` deletes with the
+    /// root. The run AFTER it belongs to the next root and stays.
+    fn losesTrivia(self: *Ctx, root: u32, span: Diag.Span) bool {
+        const above = if (root > 0) self.tree.spanOf(self.tree.root[root - 1]).end else 0;
+        const source = self.tree.source;
+        return hasComment(source[span.start..span.end]) or hasComment(source[above..span.start]);
+    }
+
     fn symbolJson(self: *Ctx, text: []const u8) Error![]const u8 {
         var out: value.Buf = .empty;
         defer out.deinit(self.gpa);
         try value.symbol(self.gpa, &out, text);
         return self.arena.dupe(u8, out.items);
+    }
+
+    // ---- landmarks re-pointed ----
+
+    /// What a retarget reaches, and what it leaves: the rewrites in
+    /// document order, how many things the selection resolved to, and the
+    /// targets that were positioned literally — how many, and the first.
+    const Found = struct {
+        rewrites: []const Rewrite,
+        reached: u32,
+        literal: u32,
+        first_literal: ?Diag.Span,
+    };
+
+    /// `retarget`: re-point the relations the selection reaches at the
+    /// landmark `x.to` names.
+    ///
+    /// Nothing about a relation changes but its landmark's NAME — the edge
+    /// stays, the offset is carried as written — so the edit is the
+    /// smallest there is: a `replace` of the landmark TOKEN, at the
+    /// address of wherever the author wrote it (a keyframe's `:at`, a
+    /// section's `:until`, a formula lane's `:expr`). The relation keeps
+    /// its layout, the expression around an origin keeps every byte, and a
+    /// comment inside it survives.
+    ///
+    /// The document as the retarget LEAVES it is asked what a landmark's
+    /// move is asked (`moveAll`), before a single action: its landmark
+    /// table is built with the rewrites in place of the document's
+    /// relations (`afterOf`), and over it every relation left as written
+    /// must still land (`refuseStranded`) and no section may close before
+    /// it opens (`refuseReversed`). Two more are the retarget's own, and
+    /// come first: the landmark has to exist, and the rewrites may not put
+    /// the landmarks on a circle — neither of which has a table to be
+    /// asked of. One refusal in all: the first fact that stops it.
+    fn retarget(self: *Ctx, x: Op.Retarget) Error!void {
+        const found = (try self.rewritesOf(x)) orelse return;
+        defer self.gpa.free(found.rewrites);
+        self.b.summary.targets = found.reached;
+        if (found.rewrites.len == 0) {
+            try self.refuseNothingToRetarget(x, found);
+            return;
+        }
+
+        // One refusal: the first fact that stops the retarget is the one
+        // said, and nothing that follows from it is said beside it.
+        try self.refuseDangling(found.rewrites);
+        if (self.b.summary.refused) return;
+        try self.refuseCycle(found.rewrites);
+        if (self.b.summary.refused) return;
+        const shift: Shift = .{ .rewrites = found.rewrites };
+        const table = try self.afterOf(shift);
+        try self.refuseStranded(&table, shift);
+        if (self.b.summary.refused) return;
+        try self.refuseReversed(&table);
+        if (self.b.summary.refused) return;
+
+        // Document order, as a rename's writes: a retarget touches tokens
+        // all over a document, and the order it touches them in is the
+        // document's own. The write is `tokenSwaps`'s — a landmark's
+        // `rename` makes the same one.
+        const json = try self.symbolJson(x.to);
+        var writes: std.ArrayList(Write) = .empty;
+        if (!try self.tokenSwaps(&writes, found.rewrites, json)) return;
+        std.sort.insertion(Write, writes.items, {}, byDocumentOrder);
+        for (writes.items) |w| try self.b.replace(w.site, w.json);
+
+        // What was positioned literally is not the operation's business,
+        // and a host wants to know it saw those targets: said, not refused.
+        if (found.literal > 0) {
+            try self.b.note(
+                .edit_range_empty,
+                .info,
+                found.first_literal.?,
+                "{d} target(s) in the selection are positioned literally and were left alone",
+                .{found.literal},
+            );
+        }
+    }
+
+    /// The relations the selection reaches, in document order: every
+    /// resolved target's `at_rel`, a section's `until` relation, and the
+    /// origins of every FORMULA lane the selection names — a formula lane
+    /// has no content targets, so naming the lane is the question, and a
+    /// `kinds` filter does not reach them. A `range` keeps the origins
+    /// that resolve inside it. Of the relations, the ones of the edge
+    /// asked for that do not already name the landmark are rewrites; the
+    /// rest are passed over. Null after a refusal.
+    ///
+    /// The walk is the document's one (`relations`); what the selection
+    /// reaches is read off it by owner.
+    fn rewritesOf(self: *Ctx, x: Op.Retarget) Error!?Found {
+        var r = try Select.resolve(self.gpa, self.d, x.sel);
+        defer r.deinit();
+        if (r.bound) |span| {
+            try self.b.refuse(
+                .edit_target_bound,
+                span,
+                "this lane's content lives in its anchor's file; inline it first",
+                .{},
+            );
+            return null;
+        }
+        var found: Found = .{ .rewrites = &.{}, .reached = 0, .literal = 0, .first_literal = null };
+        var out: std.ArrayList(Rewrite) = .empty;
+        errdefer out.deinit(self.gpa);
+        // Which targets a rewrite came from: one positioned literally and
+        // reached by nothing else is left alone, and counted.
+        const hit = try self.arena.alloc(bool, r.targets.len);
+        @memset(hit, false);
+        for (try self.relations()) |h| {
+            if (h.owner == .origin) {
+                if (try self.takeOrigin(&out, h, x)) found.reached += 1;
+                continue;
+            }
+            const ti = among(r.targets, h.owner) orelse continue;
+            if (try self.take(&out, h.rel, x, heldNode(self.d, h.owner))) hit[ti] = true;
+        }
+        found.reached += @intCast(r.targets.len);
+        for (r.targets, hit) |t, reached| {
+            if (reached or self.relationOf(t) != null) continue;
+            if (found.literal == 0) found.first_literal = t.span;
+            found.literal += 1;
+        }
+        // Where a reader meets them: the walk is the landmarks, the content
+        // and the origins in turn, which is not the text's own order once a
+        // selection spans both — and the first two refusals name "the first
+        // relation it would rewrite".
+        std.sort.insertion(Rewrite, out.items, {}, byRewriteStart);
+        found.rewrites = try out.toOwnedSlice(self.gpa);
+        return found;
+    }
+
+    /// Whether `h` — an origin's relation — is a rewrite. An origin is
+    /// reached by NAMING its lane, as only a selection that names lanes
+    /// asks about origins, and a `range` keeps the origins that resolve
+    /// inside it. True when `h` is the origin's `from`, the one entry that
+    /// counts the origin as reached: its `until` is the same origin.
+    fn takeOrigin(self: *Ctx, out: *std.ArrayList(Rewrite), h: Held, x: Op.Retarget) Error!bool {
+        const g = h.owner.origin;
+        const lane = self.d.lanes[g.lane];
+        const names = x.sel.lanes orelse return false;
+        if (!Select.wanted(names, lane.name)) return false;
+        if (!x.sel.covers(lane.origins[g.item].from_tick)) return false;
+        _ = try self.take(out, h.rel, x, null);
+        return !g.until;
+    }
+
+    /// Whether `rel` is one the retarget re-points — of the edge asked
+    /// for, and not on the landmark already — and, if so, a rewrite
+    /// recorded. `node` is the landmark it positions, if it positions one.
+    fn take(
+        self: *Ctx,
+        out: *std.ArrayList(Rewrite),
+        rel: doc.Relation,
+        x: Op.Retarget,
+        node: ?usize,
+    ) Error!bool {
+        if (x.edge) |edge| {
+            if (rel.edge != edge) return false;
+        }
+        if (std.mem.eql(u8, rel.target, x.to)) return false;
+        try out.append(self.gpa, .{ .rel = rel, .to = x.to, .node = node });
+        return true;
+    }
+
+    /// Nothing in the selection is written against another landmark —
+    /// every target of it positioned literally, or already on the one
+    /// named, or no relation reached at all.
+    fn refuseNothingToRetarget(self: *Ctx, x: Op.Retarget, found: Found) Error!void {
+        const span = self.selectionSpan(x.sel);
+        if (found.literal > 0) {
+            try self.b.refuse(
+                .edit_range_empty,
+                span,
+                "nothing to retarget: {d} target(s) in the selection are positioned literally",
+                .{found.literal},
+            );
+            return;
+        }
+        try self.b.refuse(
+            .edit_range_empty,
+            span,
+            "nothing to retarget: the selection names no relation written against another landmark",
+            .{},
+        );
+    }
+
+    /// `"to"` has to be a landmark of each relation's KIND — a section's
+    /// `:name` for a `(start …)` or an `(end …)`, a cue's `:id` for an
+    /// `(at-cue …)` — or the write would leave a name nothing declares.
+    /// Refused on the first relation it would rewrite, in document order,
+    /// at that relation's landmark token.
+    fn refuseDangling(self: *Ctx, rewrites: []const Rewrite) Error!void {
+        for (rewrites) |r| {
+            const named = if (r.rel.edge == .at_cue)
+                cueWithId(self.d, r.to) != null
+            else
+                sectionNamed(self.d, r.to) != null;
+            if (named) continue;
+            var text: std.Io.Writer.Allocating = .init(self.arena);
+            r.rel.write(&text.writer) catch return error.OutOfMemory;
+            const missing = if (r.rel.edge == .at_cue)
+                "no cue has the id"
+            else
+                "no section is named";
+            try self.b.refuse(
+                .edit_reference_dangling,
+                r.rel.target_span,
+                "{s} `{s}`, so {s} cannot be re-pointed at it",
+                .{ missing, r.to, text.written() },
+            );
+            return;
+        }
+    }
+
+    /// The rewrite that would put the landmarks on a circle: the edge it
+    /// defines comes to wait on itself through the relations that position
+    /// the landmarks. Only a relation that positions a landmark can, and
+    /// only through a rewrite — the document loaded, so every circle in
+    /// what it would become passes through one. The loader's own code for
+    /// the fact and the loader's own path, `x.end → y.start → x.end`: the
+    /// loop from the relation that closes it back round to itself.
+    fn refuseCycle(self: *Ctx, rewrites: []const Rewrite) Error!void {
+        for (rewrites) |r| {
+            const k = r.node orelse continue;
+            const target = landmarkNode(self.d, r.moved()) orelse continue;
+            const path = (try self.waitsOn(rewrites, target, k)) orelse continue;
+            var text: std.Io.Writer.Allocating = .init(self.arena);
+            self.writeNodeTo(&text.writer, k) catch return error.OutOfMemory;
+            for (path) |member| {
+                text.writer.writeAll(" → ") catch return error.OutOfMemory;
+                self.writeNodeTo(&text.writer, member) catch return error.OutOfMemory;
+            }
+            try self.b.refuse(
+                .reference_cycle,
+                r.rel.span,
+                "relations wait on each other in a circle: {s}",
+                .{text.written()},
+            );
+            return;
+        }
+    }
+
+    /// Whether landmark node `from` waits on node `to` through the
+    /// relations that position the landmarks, with `rewrites` in force —
+    /// and the path it takes, `from … to`. A breadth-first search, lowest
+    /// node first at every branch, as the resolver's own walk is, so the
+    /// path a refusal carries is the one the reload would have reported.
+    /// Null when it does not.
+    fn waitsOn(self: *Ctx, rewrites: []const Rewrite, from: usize, to: usize) Error!?[]const usize {
+        const n = 2 * self.d.sections.len + self.d.cues.len;
+        const arena = self.arena;
+        const queue = try arena.alloc(usize, n);
+        const prev = try arena.alloc(usize, n);
+        const seen = try arena.alloc(bool, n);
+        @memset(seen, false);
+        queue[0] = from;
+        seen[from] = true;
+        prev[from] = from;
+        var head: usize = 0;
+        var tail: usize = 1;
+        // Bounded by the node count: a node enters the queue at most once.
+        while (head < tail) : (head += 1) {
+            const at = queue[head];
+            if (at == to) return try trail(arena, from, to, prev);
+            for (self.waitsOnNodes(rewrites, at)) |dep| {
+                const named = dep orelse continue;
+                if (seen[named]) continue;
+                seen[named] = true;
+                prev[named] = at;
+                queue[tail] = named;
+                tail += 1;
+            }
+        }
+        return null;
+    }
+
+    /// What landmark node `k` waits on, with `rewrites` in force: a
+    /// section's END on its own start — a `:dur` end is measured from it,
+    /// and so is every other — and any edge on the landmark its relation
+    /// names. The resolver's own two (`Relations.Work.dependencies`), in
+    /// its order.
+    fn waitsOnNodes(self: *Ctx, rewrites: []const Rewrite, k: usize) [2]?usize {
+        const sections = 2 * self.d.sections.len;
+        const is_end = k < sections and k % 2 == 1;
+        var rel: ?doc.Relation = null;
+        if (k < sections) {
+            const s = self.d.sections[k / 2];
+            if (is_end) {
+                if (s.until) |u| switch (u) {
+                    .relation => |r| rel = r,
+                    .literal => {},
+                };
+            } else {
+                rel = s.at_rel;
+            }
+        } else {
+            rel = self.d.cues[k - sections].at_rel;
+        }
+        const named = if (rel) |written|
+            landmarkNode(self.d, relationUnder(.{ .rewrites = rewrites }, written))
+        else
+            null;
+        return .{ if (is_end) k - 1 else null, named };
+    }
+
+    /// A landmark node as a path spells it — the landmark itself, never
+    /// the relation that waits on it: `x.start`, `x.end` or `cue k`.
+    fn writeNodeTo(self: *Ctx, writer: anytype, k: usize) !void {
+        const sections = 2 * self.d.sections.len;
+        if (k >= sections) {
+            // A cue nothing can name is no relation's target, so it is
+            // never on a path: the id is there.
+            try writer.print("cue {s}", .{self.d.cues[k - sections].id.?});
+            return;
+        }
+        const section = self.d.sections[k / 2];
+        try writer.print("{s}.{s}", .{ section.name, if (k % 2 == 1) "end" else "start" });
     }
 
     // ---- binding ----
@@ -2155,6 +3634,359 @@ const Ctx = struct {
     }
 };
 
+/// Where every landmark edge sits ONCE A PLAN HAS LANDED: what a relation
+/// on a form the plan is writing is re-measured from.
+///
+/// The landmark a relation names may be moving in the SAME plan — a
+/// whole-lane retime takes the section and the keyframe written against
+/// it — and an offset measured from where the landmark IS would be wrong
+/// by exactly the landmark's own move. So the plan is read once, up
+/// front, into this table (`Ctx.afterOf`): each section's start, each end
+/// by the closing it was written with, each cue. The slices are the plan
+/// arena's.
+const After = struct {
+    start: []i64,
+    end: []i64,
+    cue: []i64,
+
+    /// The tick `rel`'s landmark edge is at, or null when no form
+    /// declares it. `d` is the document the table was built from.
+    fn landmark(self: *const After, d: *const doc.Doc, rel: doc.Relation) ?i64 {
+        if (rel.edge == .at_cue) {
+            const i = cueWithId(d, rel.target) orelse return null;
+            return self.cue[i];
+        }
+        const i = sectionNamed(d, rel.target) orelse return null;
+        return if (rel.edge == .end) self.end[i] else self.start[i];
+    }
+};
+
+/// How a plan moves the landmarks: the batch `moveAll` is about to plan,
+/// where only the forms it names move; `stretch`'s mapping, which every
+/// tick goes through; or `retarget`'s rewrites, which move no form and
+/// change the RELATIONS that position them instead. No rewrites is the
+/// document as it stands — the table a `duplicate` measures a copy from.
+const Shift = union(enum) {
+    batch: []const Ctx.Move,
+    stretch: struct { x: Op.Stretch, growth: i64 },
+    rewrites: []const Rewrite,
+};
+
+/// One relation a `retarget` re-points: the relation as the document wrote
+/// it, and the landmark it will name instead. Its edge and its offset are
+/// carried as written — the name is the one thing that changes.
+const Rewrite = struct {
+    rel: doc.Relation,
+    to: []const u8,
+    /// The landmark node the relation POSITIONS — a section's start, its
+    /// end, a cue — in the resolver's own numbering (`landmarkNode`), or
+    /// null for a relation on content or inside an expression, which
+    /// positions no landmark and so can close no circle.
+    node: ?usize = null,
+
+    /// The relation as the retarget leaves it: what has to land, and what
+    /// a message about it names.
+    fn moved(self: Rewrite) doc.Relation {
+        var out = self.rel;
+        out.target = self.to;
+        return out;
+    }
+};
+
+/// One child of one of the timeline's lanes, as an `Owner` names it.
+const Spot = struct { lane: u32, item: u32 };
+
+/// The form a relation belongs to: where it is written, and what a plan
+/// that moves, renames or removes that form does to it.
+const Owner = union(enum) {
+    /// A section's `:at` (`end` false) or its relational `:until`.
+    section: struct { item: u32, end: bool },
+    /// A cue's `:at`.
+    cue: u32,
+    note: Spot,
+    keyframe: Spot,
+    clip: Spot,
+    event: Spot,
+    /// A `(place …)`'s `:at`.
+    place: u32,
+    /// A formula lane's origin: its `from`, or the `until` a `progress`
+    /// window ends on. `item` is the origin among the lane's.
+    origin: struct { lane: u32, item: u32, until: bool },
+};
+
+/// One relation the document holds, and the form it belongs to — what
+/// `Ctx.relations` walks, in its one pass over the document.
+const Held = struct { rel: doc.Relation, owner: Owner };
+
+/// What `edit_name_taken` says, per kind of name: each the rule the loader
+/// holds that name to.
+const section_taken = "a section named `{s}` is already declared; a section's :name is the " ++
+    "landmark every (start …) and (end …) resolves to, so two of one name would be two landmarks";
+const scene_taken = "a pass-through (scene …) named `{s}` is already in the document; a section " ++
+    "exports to a scene of its own name";
+const cue_taken = "a cue with the id `{s}` is already declared; a cue's :id is the landmark " ++
+    "every (at-cue …) resolves to";
+const lane_taken = "a lane named `{s}` is already declared; a lane's name is unique across the " ++
+    "timeline's lanes";
+const phrase_lane_taken = "phrase `{s}` already has a lane named `{s}`; a phrase lane's name is " ++
+    "what its binds resolve by";
+const phrase_taken = "a phrase named `{s}` is already declared; a phrase's :name is what every " ++
+    "clip's :phrase and every placement names";
+const anchor_taken = "an anchor with the id `{s}` is already declared; an anchor's :id is what " ++
+    "a :conductor and a bound lane's :from name";
+
+/// The form `o` holds its relation on, as a selection's target — what
+/// `checkKept` asks whether the plan moves or re-spells. Null for an
+/// origin, which no plan re-spells (a formula lane's expression is the
+/// author's), and for an event, which no selection reaches.
+fn heldTarget(d: *const doc.Doc, o: Owner) ?Select.Target {
+    return switch (o) {
+        .section => |s| sectionTarget(s.item, d.sections[s.item]),
+        .cue => |j| cueTarget(j, d.cues[j]),
+        .note => |s| contentTarget(.note, "notes", d, s),
+        .keyframe => |s| contentTarget(.keyframe, "keyframes", d, s),
+        .clip => |s| contentTarget(.clip, "clips", d, s),
+        .place => |i| .{
+            .kind = .place,
+            .lane = null,
+            .item = i,
+            .at = d.places[i].at,
+            .dur = 0,
+            .key = null,
+            .span = d.places[i].span,
+        },
+        .origin, .event => null,
+    };
+}
+
+/// A lane child as `Select.resolve` would have resolved it — `strandedIn`'s
+/// target, which asks only whether the plan moves the form.
+fn contentTarget(
+    comptime kind: Select.Kind,
+    comptime field: []const u8,
+    d: *const doc.Doc,
+    s: Spot,
+) Select.Target {
+    const item = @field(d.lanes[s.lane], field)[s.item];
+    return .{
+        .kind = kind,
+        .lane = s.lane,
+        .item = s.item,
+        .at = item.at,
+        .dur = if (@hasField(@TypeOf(item), "dur")) item.dur else 0,
+        .key = if (kind == .note) item.key else null,
+        .span = item.span,
+    };
+}
+
+/// Whether `t` IS the form `o` names: the same item of the same kind. A
+/// section's two relations share one form, so one target owns both.
+fn owns(t: Select.Target, o: Owner) bool {
+    return switch (o) {
+        .section => |s| t.kind == .section and t.item == s.item,
+        .cue => |j| t.kind == .cue and t.item == j,
+        .place => |i| t.kind == .place and t.item == i,
+        .origin, .event => false,
+        .note => |s| t.kind == .note and t.lane == s.lane and t.item == s.item,
+        .keyframe => |s| t.kind == .keyframe and t.lane == s.lane and t.item == s.item,
+        .clip => |s| t.kind == .clip and t.lane == s.lane and t.item == s.item,
+    };
+}
+
+/// The place `o`'s form holds among `targets` — the selection resolved to
+/// it, or the removal takes it — or null when it is not one of them. A
+/// linear scan, the profile of this file's other passes over content: a
+/// document holds a few hundred targets and a plan reaches a handful of
+/// relations.
+fn among(targets: []const Select.Target, o: Owner) ?usize {
+    for (targets, 0..) |t, i| {
+        if (owns(t, o)) return i;
+    }
+    return null;
+}
+
+/// The landmark node `o`'s relation POSITIONS, in the resolver's own
+/// numbering (`landmarkNode`): a section's start is `2i`, its end `2i + 1`,
+/// and a cue's is `2n + j`. Null for everything else — content and origins
+/// position no landmark, and so can close no circle.
+fn heldNode(d: *const doc.Doc, o: Owner) ?usize {
+    return switch (o) {
+        .section => |s| @as(usize, 2) * s.item + @as(usize, @intFromBool(s.end)),
+        .cue => |j| 2 * d.sections.len + @as(usize, j),
+        else => null,
+    };
+}
+
+/// The lane of phrase `p` called `name`, or null when the phrase has none.
+fn phraseLane(p: doc.Phrase, name: []const u8) ?doc.Lane {
+    for (p.lanes) |lane| {
+        if (std.mem.eql(u8, lane.name, name)) return lane;
+    }
+    return null;
+}
+
+/// Whether two relations are held by the form a message names alike: a
+/// lane holds every one of its children's, and everything else is one
+/// form per owner — a section's two edges read differently.
+fn sameHolder(a: Owner, b: Owner) bool {
+    return switch (a) {
+        inline .note, .keyframe, .clip, .event => |x| switch (b) {
+            inline .note, .keyframe, .clip, .event => |y| x.lane == y.lane,
+            else => false,
+        },
+        else => std.meta.eql(a, b),
+    };
+}
+
+/// Whether `text` holds a comment: a `;` to the end of its line, or a
+/// `#|` block, outside a string literal — a `;` or a `#` inside one is the
+/// author's own text, backslash escapes and all.
+fn hasComment(text: []const u8) bool {
+    var in_string = false;
+    var i: usize = 0;
+    // Bounded by the text's length: every step consumes one byte, and an
+    // escaped quote the one after it.
+    while (i < text.len) : (i += 1) {
+        if (in_string) {
+            if (text[i] == '\\') i += 1 else if (text[i] == '"') in_string = false;
+        } else if (text[i] == '"') {
+            in_string = true;
+        } else if (text[i] == ';') {
+            return true;
+        } else if (text[i] == '#' and i + 1 < text.len and text[i + 1] == '|') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// `rel` as the plan leaves it: the document's own, or — under a
+/// retarget — the landmark it is re-pointed at. A relation is told apart
+/// by the span of its form, which is one occurrence in one text. Never
+/// null: a plan re-points a relation or leaves it, and never erases one.
+fn relationUnder(shift: Shift, rel: doc.Relation) doc.Relation {
+    return switch (shift) {
+        .rewrites => |list| if (rewriteOf(list, rel)) |r| r.moved() else rel,
+        else => rel,
+    };
+}
+
+/// The rewrite that re-points `rel`, if `rewrites` holds one.
+fn rewriteOf(rewrites: []const Rewrite, rel: doc.Relation) ?Rewrite {
+    for (rewrites) |r| {
+        if (r.rel.span.start == rel.span.start and r.rel.span.end == rel.span.end) return r;
+    }
+    return null;
+}
+
+/// The landmark node `rel` names, in the resolver's own numbering
+/// (`Relations.Work`): section `i`'s start is `2i`, its end `2i + 1`, and
+/// cue `j` of `n` sections is `2n + j`. Null when no form declares it.
+fn landmarkNode(d: *const doc.Doc, rel: doc.Relation) ?usize {
+    if (rel.edge == .at_cue) {
+        const j = cueWithId(d, rel.target) orelse return null;
+        return 2 * d.sections.len + j;
+    }
+    const i = sectionNamed(d, rel.target) orelse return null;
+    return 2 * @as(usize, i) + @intFromBool(rel.edge == .end);
+}
+
+/// A section's `Select.Target`, from the document by index — what the
+/// landmark table is built from, for forms no selection named.
+fn sectionTarget(i: usize, s: doc.Section) Select.Target {
+    return .{
+        .kind = .section,
+        .lane = null,
+        .item = @intCast(i),
+        .at = s.at,
+        .dur = s.dur,
+        .key = null,
+        .span = s.span,
+    };
+}
+
+/// A cue's `Select.Target`, as `sectionTarget` builds a section's.
+fn cueTarget(j: usize, c: doc.Cue) Select.Target {
+    return .{
+        .kind = .cue,
+        .lane = null,
+        .item = @intCast(j),
+        .at = c.at,
+        .dur = 0,
+        .key = null,
+        .span = c.span,
+    };
+}
+
+/// The FIRST section declared under `name` — the landmark, as SJON's own
+/// index resolves it (a later duplicate is the manifest's complaint), or
+/// null when none is.
+fn sectionNamed(d: *const doc.Doc, name: []const u8) ?u32 {
+    for (d.sections, 0..) |s, i| {
+        if (std.mem.eql(u8, s.name, name)) return @intCast(i);
+    }
+    return null;
+}
+
+/// The first cue whose `:id` is `id`, or null when none is.
+fn cueWithId(d: *const doc.Doc, id: []const u8) ?u32 {
+    for (d.cues, 0..) |c, i| {
+        const declared = c.id orelse continue;
+        if (std.mem.eql(u8, declared, id)) return @intCast(i);
+    }
+    return null;
+}
+
+/// Where `rel`'s landmark edge sits in the document as it stands — the
+/// tick its offset last landed from — or null when no form declares it.
+fn landmarkNow(d: *const doc.Doc, rel: doc.Relation) ?i64 {
+    if (rel.edge == .at_cue) return d.cues[cueWithId(d, rel.target) orelse return null].at;
+    const s = d.sections[sectionNamed(d, rel.target) orelse return null];
+    return if (rel.edge == .end) s.at +| s.dur else s.at;
+}
+
+/// The token a refusal about a relation's OFFSET points at: the offset's
+/// own when one is written, the relation's whole form when it is about to
+/// gain one (an unwritten offset has an empty span).
+fn offsetToken(rel: doc.Relation) Diag.Span {
+    return if (rel.offset_span.end > rel.offset_span.start) rel.offset_span else rel.span;
+}
+
+/// The token the LOADER points a landing's failure at (`Relations`'s own
+/// reports): the whole relation for a landing off the grid, the offset for
+/// one it refuses.
+fn loaderToken(rel: doc.Relation, why: Relations.Failure) Diag.Span {
+    return switch (why) {
+        .negative, .overflow => rel.span,
+        else => offsetToken(rel),
+    };
+}
+
+/// Whether `targets` are placements and nothing else — the selection an
+/// operation about another kind has nothing to do with.
+fn onlyPlaces(targets: []const Select.Target) bool {
+    if (targets.len == 0) return false;
+    for (targets) |t| {
+        if (t.kind != .place) return false;
+    }
+    return true;
+}
+
+/// Whether `m` asks its target for a LENGTH that changes something — the
+/// one case a `:until` section's end is the plan's to set rather than its
+/// landmark's to give.
+fn asksLength(m: Ctx.Move, t: Select.Target) bool {
+    const dur = m.dur orelse return false;
+    return m.to != t.at or dur != t.dur;
+}
+
+/// `slot` takes `tick`; true when that was a change.
+fn put(slot: *i64, tick: i64) bool {
+    if (slot.* == tick) return false;
+    slot.* = tick;
+    return true;
+}
+
 /// The keys an address can put on a lane, in the order the schema
 /// declares them — the set `unbind` takes off again, and the set
 /// `ops_bound.materialize` takes off with it. Shared so the two cannot
@@ -2219,6 +4051,36 @@ fn byFinal(finals: []const i64, x: usize, y: usize) bool {
 
 fn byDocumentOrder(_: void, x: Ctx.Write, y: Ctx.Write) bool {
     return locate.Site.order(x.site, y.site) == .lt;
+}
+
+/// Two rewrites by where their relations sit in the document.
+fn byRewriteStart(_: void, x: Rewrite, y: Rewrite) bool {
+    return x.rel.span.start < y.rel.span.start;
+}
+
+/// Two held relations by where their forms sit in the document.
+fn byRelationStart(_: void, x: Held, y: Held) bool {
+    return x.rel.span.start < y.rel.span.start;
+}
+
+/// The walked path `from … to`, read back through the parents.
+fn trail(
+    arena: std.mem.Allocator,
+    from: usize,
+    to: usize,
+    prev: []const usize,
+) Error![]const usize {
+    var out: std.ArrayList(usize) = .empty;
+    var at = to;
+    while (true) {
+        // Bounded by the node count: a node is visited once, so the chain
+        // of parents ends at `from` — whose parent is itself — within it.
+        try out.append(arena, at);
+        if (at == from) break;
+        at = prev[at];
+    }
+    std.mem.reverse(usize, out.items);
+    return out.items;
 }
 
 /// Where a stretch puts one tick: before the range it stays, inside it
@@ -3976,4 +5838,2406 @@ test "ops: a copy of a form holding an infinity is refused, never an action carr
     var applied = try apply.apply(gpa, fx.source, &p);
     defer applied.deinit();
     try testing.expectEqualStrings(fx.source, applied.text);
+}
+
+// ---------------------------------------------------------------------------
+// Landmarks: a position written against one moves by its OFFSET
+// ---------------------------------------------------------------------------
+
+const exporter = @import("../export/export.zig");
+const export_support = @import("../export/test_support.zig");
+
+/// One beat of `[4 4]` — the unit the Tide documents are written in.
+const beat = TPQ;
+
+/// The Tide design input, `docs/plans/tide/proposed.sjon`: the document the
+/// plan's headline edit is asked about. The caller frees it.
+fn tide(gpa: std.mem.Allocator) ![:0]u8 {
+    return readRepo(gpa, "docs/plans/tide/proposed.sjon");
+}
+
+/// A repo file's bytes, NUL-terminated — the Tide documents under
+/// `docs/plans/tide/`, read the way `export/score.zig`'s tests read them.
+fn readRepo(gpa: std.mem.Allocator, rel: []const u8) ![:0]u8 {
+    const root = @import("build_options").repo_root;
+    const path = try std.fs.path.join(gpa, &.{ root, rel });
+    defer gpa.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(8 << 20));
+    defer gpa.free(bytes);
+    return gpa.dupeZ(u8, bytes);
+}
+
+/// `source` with `from` replaced by `to`. `from` must occur exactly once,
+/// so a test cannot quietly pin the wrong one. NUL-terminated, so a test
+/// can load the result as a document; the caller frees.
+fn with(gpa: std.mem.Allocator, source: []const u8, from: []const u8, to: []const u8) ![:0]u8 {
+    const at = std.mem.indexOf(u8, source, from) orelse return error.NoSuchText;
+    const rest = source[at + from.len ..];
+    if (std.mem.indexOf(u8, rest, from) != null) return error.AmbiguousText;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, source[0..at]);
+    try out.appendSlice(gpa, to);
+    try out.appendSlice(gpa, rest);
+    return out.toOwnedSliceSentinel(gpa, 0);
+}
+
+/// Plan `op` over `source`, apply it, pin the document it produces byte
+/// for byte, and pin that the document reloads — plan 07's contract, as
+/// `expectPlanOn` pins it, for a document too long to spell out twice.
+fn expectEdited(source: [:0]const u8, op: Op.Op, want: []const u8) !void {
+    const gpa = testing.allocator;
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, op);
+    defer p.deinit();
+    for (p.diags.items()) |d| std.debug.print("edit: {t}: {s}\n", .{ d.code, d.message });
+    try testing.expect(!p.summary.refused);
+
+    var applied = try apply.apply(gpa, fx.source, &p);
+    defer applied.deinit();
+    try testing.expectEqualStrings(want, applied.text);
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    try testing.expectEqualStrings(want, re.text());
+}
+
+/// The plan is a refusal: nothing planned, and `code` said at `span`.
+fn expectRefusal(p: *const Plan.Plan, code: Diag.Code, span: Diag.Span) !void {
+    try testing.expect(p.summary.refused);
+    try testing.expectEqual(@as(usize, 0), p.actions.len);
+    const d = p.findDiag(code) orelse {
+        for (p.diags.items()) |x| {
+            std.debug.print("refused with {t}: {s}\n", .{ x.code, x.message });
+        }
+        return error.NotRefusedWith;
+    };
+    try testing.expectEqual(span, d.span);
+}
+
+/// A selection of the one section that opens at `at`.
+fn sectionAt(at: i64) Select.Select {
+    return .{ .kinds = .{ .section = true }, .range = .{ at, at + 1 } };
+}
+
+/// A score from its `(transport …)` on, the cue comments left out: the two
+/// things that differ between the proposal's export and its absolute twin
+/// (the header names the source file; the proposal carries two cues).
+fn fromTransport(gpa: std.mem.Allocator, text: []const u8) ![]u8 {
+    const start = std.mem.indexOf(u8, text, "(transport ") orelse return error.NoTransport;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var lines = std.mem.splitScalar(u8, text[start..], '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "; cue ")) continue;
+        try out.appendSlice(gpa, line);
+        try out.append(gpa, '\n');
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "ops: the Tide cut — chorus to 26b, its fixed end and every dependent left as written" {
+    // The plan's own headline: "move one section start from 24b to 26b".
+    // One action, the section's `:at`; `:until 52b` is a FIXED endpoint
+    // and does not move; `close :until (start chorus)` and everything
+    // written on either follow with no text of their own changed.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{
+        .sel = sectionAt(24 * beat),
+        .to = 26 * beat,
+    } });
+    defer p.deinit();
+    try testing.expect(!p.summary.refused);
+    try testing.expectEqual(@as(usize, 1), p.actions.len);
+
+    var applied = try apply.apply(gpa, fx.source, &p);
+    defer applied.deinit();
+    const want = try with(
+        gpa,
+        source,
+        "(section :name chorus :at 24b :until 52b)",
+        "(section :name chorus :at 26q :until 52b)",
+    );
+    defer gpa.free(want);
+    // Byte for byte the source with that one token changed. The token is
+    // the printer's `26q`: a literal tick is `map.spell`'s, as slice 1's
+    // own print of this document spells `24b` as `6bar`.
+    try testing.expectEqualStrings(want, applied.text);
+
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    const d = re.doc_();
+    try testing.expectEqual(@as(i64, 26 * beat), d.sections[2].at);
+    try testing.expectEqual(@as(i64, 26 * beat), d.sections[2].dur);
+    try testing.expectEqual(@as(i64, 16 * beat), d.sections[1].at);
+    try testing.expectEqual(@as(i64, 10 * beat), d.sections[1].dur);
+    try testing.expectEqual(@as(i64, 25 * beat), d.places[0].at);
+    // `zoom` is written on `close`, whose start did not move: it opens
+    // where it did, and pulls back a beat before the new cut. `shot`'s
+    // settle is ON the cut.
+    const zoom = d.lanes[4].keyframes;
+    try testing.expectEqual(@as(i64, 16 * beat), zoom[0].at);
+    try testing.expectEqual(@as(i64, 25 * beat), zoom[1].at);
+    try testing.expectEqual(@as(i64, 26 * beat), d.lanes[0].keyframes[1].at);
+
+    // …and that document exports the absolute twin's score, from the
+    // transport on: the edit moved the cut and nothing else.
+    var ex = try export_support.fromText(gpa, applied.text);
+    defer ex.deinit();
+    var score = try exporter.exportScore(gpa, &ex.doc, &ex.derived, &.{}, .{});
+    defer score.deinit();
+    const twin_text = try readRepo(gpa, "docs/plans/tide/expected/alternate.score.sjon");
+    defer gpa.free(twin_text);
+    const got = try fromTransport(gpa, score.text);
+    defer gpa.free(got);
+    const twin = try fromTransport(gpa, twin_text);
+    defer gpa.free(twin);
+    try testing.expectEqualStrings(twin, got);
+}
+
+test "ops: a placement written on a landmark moves by its offset, and a written offset stays written" {
+    // `(start chorus -1b)` two beats later is `(start chorus 1b)` — the
+    // landmark stays named, and the offset keeps the unit it was written
+    // in. One beat later it is `(start chorus 0b)`: an offset is never
+    // dropped because it reached zero.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    const place: Select.Select = .{ .kinds = .{ .place = true } };
+
+    const two_on = try with(
+        gpa,
+        source,
+        "(place :phrase jump :at (start chorus -1b) :repeat 3",
+        "(place :phrase jump :at (start chorus 1b) :repeat 3",
+    );
+    defer gpa.free(two_on);
+    try expectEdited(source, .{ .retime = .{ .sel = place, .delta = 2 * beat } }, two_on);
+
+    const zero = try with(
+        gpa,
+        source,
+        "(place :phrase jump :at (start chorus -1b) :repeat 3",
+        "(place :phrase jump :at (start chorus 0b) :repeat 3",
+    );
+    defer gpa.free(zero);
+    try expectEdited(source, .{ .retime = .{ .sel = place, .delta = beat } }, zero);
+
+    // …and the offset it already has is no edit at all.
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    var same = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{ .sel = place, .delta = 0 } });
+    defer same.deinit();
+    try testing.expectEqual(@as(usize, 0), same.actions.len);
+    try testing.expect(!same.summary.refused);
+}
+
+test "ops: a relation with no offset gains one, in beats while that is short and in ticks after" {
+    // `shot`'s keyframe sits exactly on `(start chorus)`. A beat back it
+    // gains `-1b`; one tick back the beat spelling is
+    // `0.0000000216783b`, so the offset is spelled in ticks.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    const on_cut: Select.Select = .{
+        .lanes = &.{"shot"},
+        .kinds = .keyframes,
+        .range = .{ 24 * beat, 24 * beat + 1 },
+    };
+    const line = "(keyframe :at (start chorus) :value 1 :ease hold))";
+
+    const back = try with(
+        gpa,
+        source,
+        line,
+        "(keyframe :at (start chorus -1b) :value 1 :ease hold))",
+    );
+    defer gpa.free(back);
+    try expectEdited(source, .{ .retime = .{ .sel = on_cut, .delta = -beat } }, back);
+
+    const tick = try with(
+        gpa,
+        source,
+        line,
+        "(keyframe :at (start chorus 1t) :value 1 :ease hold))",
+    );
+    defer gpa.free(tick);
+    try expectEdited(source, .{ .nudge = .{ .sel = on_cut, .delta = .{ .ticks = 1 } } }, tick);
+}
+
+test "ops: an offset keeps the unit it was written in" {
+    // A `t` offset stays `t` and a `q` offset stays `q`: neither is
+    // re-spelled in beats because that is what the document mostly writes.
+    const gpa = testing.allocator;
+    const tied = test_support.tied;
+    const on_cue = 5 * beat + 8;
+    const half_back = 7 * beat + beat / 2;
+    const keyframes = Select.Kinds{ .keyframe = true };
+
+    const in_ticks = try with(
+        gpa,
+        tied,
+        "(keyframe :at (at-cue hit 8t) :value 3)",
+        "(keyframe :at (at-cue hit 11t) :value 3)",
+    );
+    defer gpa.free(in_ticks);
+    try expectEdited(tied, .{ .retime = .{
+        .sel = .{ .lanes = &.{"glow"}, .kinds = keyframes, .range = .{ on_cue, on_cue + 1 } },
+        .delta = 3,
+    } }, in_ticks);
+
+    // Half a quarter before the landmark, a beat later: half a quarter after.
+    const in_quarters = try with(
+        gpa,
+        tied,
+        "(keyframe :at (end lift -0.5q) :value 2))",
+        "(keyframe :at (end lift 0.5q) :value 2))",
+    );
+    defer gpa.free(in_quarters);
+    try expectEdited(tied, .{ .retime = .{
+        .sel = .{ .lanes = &.{"glow"}, .kinds = keyframes, .range = .{ half_back, half_back + 1 } },
+        .delta = beat,
+    } }, in_quarters);
+}
+
+test "ops: an offset that cannot land where the edit puts it is refused with the loader's code, at the offset" {
+    const gpa = testing.allocator;
+    const keyframes = Select.Kinds{ .keyframe = true };
+
+    // A beat may not leave the meter segment its anchor sits in: the
+    // keyframe at `(start a 0.5b)` moves to where its offset would be
+    // `1.5b`, from `[3 4]` into `[4 4]`.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.meters);
+        defer fx.deinit();
+        const at = 2 * beat + beat / 2;
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{
+            .sel = .{ .lanes = &.{"glow"}, .kinds = keyframes, .range = .{ at, at + 1 } },
+            .delta = beat,
+        } });
+        defer p.deinit();
+        const rel = fx.doc_().lanes[0].keyframes[1].at_rel.?;
+        try expectRefusal(&p, .offset_unsupported, rel.offset_span);
+        // The loader's own sentence: a beat offset leaving its meter.
+        const why = p.findDiag(.offset_unsupported).?.message;
+        try testing.expect(std.mem.indexOf(u8, why, "cross a meter change") != null);
+    }
+
+    // Past the ceiling: the landmark two ticks under it. An offset the
+    // relation GAINS is refused at the relation, one it HAS at the offset.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.far);
+        defer fx.deinit();
+        const keys = fx.doc_().lanes[0].keyframes;
+        for ([_]struct { i64, i64, Diag.Span }{
+            .{ keys[0].at, 3, keys[0].at_rel.?.span },
+            .{ keys[1].at, 2, keys[1].at_rel.?.offset_span },
+        }) |row| {
+            var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .nudge = .{
+                .sel = .{
+                    .lanes = &.{"glow"},
+                    .kinds = keyframes,
+                    .range = .{ row[0], row[0] + 1 },
+                },
+                .delta = .{ .ticks = row[1] },
+            } });
+            defer p.deinit();
+            try expectRefusal(&p, .tick_overflow, row[2]);
+        }
+    }
+
+    // Before tick 0 a `retime` cannot land: its destination is clamped
+    // there, so an offset simply grows until the relation lands ON it.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.meters);
+        defer fx.deinit();
+        const at = 3 * beat / 2;
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{
+            .sel = .{ .lanes = &.{"glow"}, .kinds = keyframes, .range = .{ at, at + 1 } },
+            .delta = -2 * beat,
+        } });
+        defer p.deinit();
+        try testing.expect(!p.summary.refused);
+        var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+        defer re.deinit();
+        try testing.expectEqual(@as(i64, 0), re.doc_().lanes[0].keyframes[0].at);
+        const key = re.doc_().lanes[0].keyframes[0];
+        try testing.expectEqual(@as(f64, -2), key.at_rel.?.offset.?.value);
+    }
+}
+
+test "ops: every way a landing fails is the loader's code, at the offset" {
+    // `retime` cannot reach the first and the last — its destination is
+    // clamped at 0 and its deltas are whole ticks — so the four are asked
+    // of the refusal itself, each on a builder of its own. An offset the
+    // plan writes is refused at that offset, whichever way it fails; a
+    // relation the plan leaves alone is refused where the loader would.
+    const gpa = testing.allocator;
+    const rel = doc.Relation{
+        .edge = .start,
+        .target = "a",
+        .offset = .{ .value = -1, .unit = .b },
+        .span = .{ .start = 10, .end = 24 },
+        .target_span = .{ .start = 17, .end = 18 },
+        .offset_span = .{ .start = 19, .end = 21 },
+    };
+    const cases = [_]struct { Relations.Failure, Diag.Code }{
+        .{ .negative, .position_negative },
+        .{ .overflow, .tick_overflow },
+        .{ .offset_unsupported, .offset_unsupported },
+        .{ .not_integer, .position_not_integer },
+    };
+    const kept = [_]Diag.Span{ rel.span, rel.span, rel.offset_span, rel.offset_span };
+    for (cases, kept) |row, loader| {
+        try testing.expectEqual(loader, loaderToken(rel, row[0]));
+    }
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    var ctx: Ctx = .{
+        .gpa = gpa,
+        .arena = arena.allocator(),
+        .d = undefined,
+        .tree = undefined,
+        .map = undefined,
+        .loc = undefined,
+        .b = undefined,
+    };
+    for (cases) |row| {
+        var b: Plan.Builder = .init(gpa);
+        ctx.b = &b;
+        try ctx.refuseLanding(row[0], rel, offsetToken(rel));
+        var p = try b.finish();
+        defer p.deinit();
+        try expectRefusal(&p, row[1], rel.offset_span);
+        const said = p.diags.items()[0].message;
+        try testing.expect(std.mem.indexOf(u8, said, "(start a -1b)") != null);
+    }
+}
+
+test "ops: moving a landmark is refused when a dependent could not follow it" {
+    const gpa = testing.allocator;
+
+    // The section `a` one beat later sits in `[4 4]`; `(start a -0.5b)`
+    // would have to reach back into `[3 4]`.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.meters);
+        defer fx.deinit();
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{
+            .sel = sectionAt(2 * beat),
+            .delta = beat,
+        } });
+        defer p.deinit();
+        const offset = fx.doc_().lanes[0].keyframes[0].at_rel.?.offset_span;
+        try expectRefusal(&p, .offset_unsupported, offset);
+    }
+
+    // The landmark two ticks on carries `(start far 1t)` past the ceiling;
+    // one tick on it still lands on the ceiling, and goes through.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.far);
+        defer fx.deinit();
+        const at = fx.doc_().sections[0].at;
+        const until = fx.doc_().lanes[0].keyframes[1].at_rel.?.span;
+        for ([_]struct { i64, bool }{ .{ 1, false }, .{ 2, true } }) |row| {
+            var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{
+                .sel = sectionAt(at),
+                .delta = row[0],
+            } });
+            defer p.deinit();
+            if (!row[1]) {
+                try testing.expect(!p.summary.refused);
+                continue;
+            }
+            try expectRefusal(&p, .tick_overflow, until);
+        }
+    }
+
+    // …and a landmark the dependents CAN follow moves with no text of
+    // theirs changed: `a` one beat earlier keeps both keyframes inside
+    // `[3 4]`, with the offsets they were written with.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.meters);
+        defer fx.deinit();
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{
+            .sel = sectionAt(2 * beat),
+            .delta = -beat,
+        } });
+        defer p.deinit();
+        try testing.expect(!p.summary.refused);
+        try testing.expectEqual(@as(usize, 1), p.actions.len);
+        var applied = try apply.apply(gpa, fx.source, &p);
+        defer applied.deinit();
+        try testing.expect(
+            std.mem.indexOf(u8, applied.text, "(keyframe :at (start a -0.5b) :value 0)") != null,
+        );
+        try testing.expect(
+            std.mem.indexOf(u8, applied.text, "(keyframe :at (start a 0.5b) :value 1)") != null,
+        );
+        var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+        defer re.deinit();
+        try testing.expectEqual(@as(i64, beat / 2), re.doc_().lanes[0].keyframes[0].at);
+        try testing.expectEqual(@as(i64, 3 * beat / 2), re.doc_().lanes[0].keyframes[1].at);
+    }
+}
+
+test "ops: resize and retime keep the closing a section was written with" {
+    // Three sections, one per closing. A resize moves the END (the start
+    // stays) and a retime the START — and in both the key that was
+    // written is the key that is written.
+    const gpa = testing.allocator;
+    const tied = test_support.tied;
+
+    const grown = [_]struct { i64, []const u8, []const u8 }{
+        .{ 0, "(section :name verse :at 0b :dur 4b)", "(section :name verse :at 0b :dur 6q)" },
+        .{
+            4 * beat,
+            "(section :name lift :at 4b :until 8b)",
+            "(section :name lift :at 4b :until 10q)",
+        },
+        .{
+            6 * beat,
+            "(section :name tag :at 6b :until (end lift -1b))",
+            "(section :name tag :at 6b :until (end lift 4b))",
+        },
+    };
+    for (grown) |row| {
+        const want = try with(gpa, tied, row[1], row[2]);
+        defer gpa.free(want);
+        try expectEdited(tied, .{ .resize = .{ .sel = sectionAt(row[0]), .dur = 6 * beat } }, want);
+    }
+
+    const moved = [_]struct { i64, []const u8, []const u8 }{
+        .{ 0, "(section :name verse :at 0b :dur 4b)", "(section :name verse :at 1q :dur 4b)" },
+        .{
+            4 * beat,
+            "(section :name lift :at 4b :until 8b)",
+            "(section :name lift :at 5q :until 8b)",
+        },
+        .{
+            6 * beat,
+            "(section :name tag :at 6b :until (end lift -1b))",
+            "(section :name tag :at 7q :until (end lift -1b))",
+        },
+    };
+    for (moved) |row| {
+        const want = try with(gpa, tied, row[1], row[2]);
+        defer gpa.free(want);
+        try expectEdited(tied, .{ .retime = .{ .sel = sectionAt(row[0]), .delta = beat } }, want);
+    }
+
+    // A `:until` section asked for the length it already has is left
+    // exactly as it was written — not re-spelled in the printer's unit.
+    {
+        var fx = try test_support.Fixture.init(gpa, tied);
+        defer fx.deinit();
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .resize = .{
+            .sel = sectionAt(4 * beat),
+            .dur = 4 * beat,
+        } });
+        defer p.deinit();
+        try testing.expectEqual(@as(usize, 0), p.actions.len);
+    }
+}
+
+test "ops: a section may not be moved, or have its landmark moved, past its end" {
+    const gpa = testing.allocator;
+
+    // `lift :at 4b :until 8b` retimed to 9b closes before it opens: the
+    // loader's `bounds_reversed`, at the `:until` token where the loader
+    // says it — and nothing is planned.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.tied);
+        defer fx.deinit();
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{
+            .sel = sectionAt(4 * beat),
+            .to = 9 * beat,
+        } });
+        defer p.deinit();
+        const text = std.mem.indexOf(u8, test_support.tied, ":until 8b)").? + ":until ".len;
+        try expectRefusal(&p, .bounds_reversed, .{
+            .start = @intCast(text),
+            .end = @intCast(text + 2),
+        });
+    }
+
+    // The Tide cut run BACKWARDS: chorus to 12b would close `close`,
+    // which is written `:until (start chorus)`, before its own 16b — said
+    // at that relation.
+    {
+        const source = try tide(gpa);
+        defer gpa.free(source);
+        var fx = try test_support.Fixture.init(gpa, source);
+        defer fx.deinit();
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{
+            .sel = sectionAt(24 * beat),
+            .to = 12 * beat,
+        } });
+        defer p.deinit();
+        const until = fx.doc_().sections[1].until.?.relation;
+        try expectRefusal(&p, .bounds_reversed, until.span);
+        try testing.expect(std.mem.indexOf(u8, p.diags.items()[0].message, "close") != null);
+    }
+
+    // A resize cannot get there: a negative length is clamped at 0, so
+    // the section closes where it opens and no earlier.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.tied);
+        defer fx.deinit();
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .resize = .{
+            .sel = sectionAt(0),
+            .dur = -5,
+        } });
+        defer p.deinit();
+        try testing.expect(!p.summary.refused);
+        var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+        defer re.deinit();
+        try testing.expectEqual(@as(i64, 0), re.doc_().sections[0].dur);
+    }
+}
+
+test "ops: a placement takes a :repeat, has no :dur, and is removed like any root" {
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    const place: Select.Select = .{ .kinds = .{ .place = true } };
+
+    // Two repeats instead of three: the launches are 23b and 31b — the
+    // third, 39b, is gone — and nothing else in the text moves.
+    const twice = try with(
+        gpa,
+        source,
+        "(place :phrase jump :at (start chorus -1b) :repeat 3",
+        "(place :phrase jump :at (start chorus -1b) :repeat 2",
+    );
+    defer gpa.free(twice);
+    try expectEdited(source, .{ .resize = .{ .sel = place, .repeat = 2 } }, twice);
+    {
+        var ex = try export_support.fromText(gpa, twice);
+        defer ex.deinit();
+        var score = try exporter.exportScore(gpa, &ex.doc, &ex.derived, &.{}, .{});
+        defer score.deinit();
+        try testing.expect(
+            std.mem.indexOf(u8, score.text, "(trigger :target jumpPacket :at [23b 31b])") != null,
+        );
+    }
+
+    // The count it already has is no edit; a `dur` is not one it has to give.
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    var same = try plan(gpa, fx.doc_(), &fx.tree, .{ .resize = .{ .sel = place, .repeat = 3 } });
+    defer same.deinit();
+    try testing.expectEqual(@as(usize, 0), same.actions.len);
+    try testing.expect(!same.summary.refused);
+
+    var no_dur = try plan(gpa, fx.doc_(), &fx.tree, .{ .resize = .{ .sel = place, .dur = beat } });
+    defer no_dur.deinit();
+    try expectRefusal(&no_dur, .edit_range_empty, fx.doc_().places[0].span);
+    try testing.expect(std.mem.indexOf(u8, no_dur.diags.items()[0].message, ":repeat") != null);
+
+    // …and `remove` takes the root out. Nothing references a placement.
+    var gone = try plan(gpa, fx.doc_(), &fx.tree, .{ .remove = .{ .sel = place } });
+    defer gone.deinit();
+    try testing.expect(!gone.summary.refused);
+    try testing.expectEqual(@as(usize, 1), gone.actions.len);
+    var re = try test_support.Reloaded.init(gpa, fx.source, &gone);
+    defer re.deinit();
+    try testing.expectEqual(@as(usize, 0), re.doc_().places.len);
+    try testing.expect(std.mem.indexOf(u8, re.text(), "(place ") == null);
+    try testing.expect(std.mem.indexOf(u8, re.text(), "(lane :name rest") != null);
+}
+
+test "ops: a batch mixes literal and relational targets, and leaves a landmark's dependents as written" {
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+
+    // `shot` holds one keyframe on a literal and one on the chorus: the
+    // first takes a literal, the second an offset, and both land a beat
+    // later, each in the slot it had.
+    const once = try with(
+        gpa,
+        source,
+        "(lane :name shot :kind curve :target stageLook\n  (keyframe :at 0b :value 0 :ease hold)",
+        "(lane :name shot :kind curve :target stageLook\n  (keyframe :at 1q :value 0 :ease hold)",
+    );
+    defer gpa.free(once);
+    const twice = try with(
+        gpa,
+        once,
+        "(keyframe :at (start chorus) :value 1 :ease hold))",
+        "(keyframe :at (start chorus 1b) :value 1 :ease hold))",
+    );
+    defer gpa.free(twice);
+    const shot: Select.Select = .{ .lanes = &.{"shot"} };
+    try expectEdited(source, .{ .retime = .{ .sel = shot, .delta = beat } }, twice);
+
+    // Everything a beat later: the literal positions move, and a relation
+    // whose landmark moved in the same plan keeps the offset it was
+    // written with — not one of those is touched. The two on the chorus's
+    // END are, because `:until 52b` did not move: their offsets take the
+    // beat instead.
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{ .sel = .{}, .delta = beat } });
+    defer p.deinit();
+    try testing.expect(!p.summary.refused);
+    // Seven literal positions — two cues, three sections, two keyframes
+    // — and two offsets: nine writes, every one of them an `:at`.
+    try testing.expectEqual(@as(usize, 9), p.actions.len);
+    for (p.actions) |a| {
+        try testing.expectEqual(Plan.Kind.set_keyword, a.kind);
+        try testing.expect(std.mem.indexOf(u8, a.json, "\"key\":\"at\"") != null);
+    }
+    var applied = try apply.apply(gpa, fx.source, &p);
+    defer applied.deinit();
+    for ([_][]const u8{
+        "(section :name chorus :at 25q :until 52b)",
+        "(cue :id accent :name \"Drum accent\" :at 25q)",
+        "(keyframe :at (start chorus) :value 1 :ease hold))",
+        "(keyframe :at (end close -1b) :value 2.8 :ease in-out-sine))",
+        "(place :phrase jump :at (start chorus -1b) :repeat 3",
+        "(section :name close :at 17q :until (start chorus))",
+        "(keyframe :at (end chorus -3b) :value 0)",
+        "(keyframe :at (end chorus 0b) :value 1 :ease in-out-sine))",
+    }) |line| {
+        try testing.expect(std.mem.indexOf(u8, applied.text, line) != null);
+    }
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    const d = re.doc_();
+    try testing.expectEqual(@as(i64, 25 * beat), d.sections[2].at);
+    try testing.expectEqual(@as(i64, 27 * beat), d.sections[2].dur);
+    try testing.expectEqual(@as(i64, 24 * beat), d.places[0].at);
+    try testing.expectEqual(@as(i64, 25 * beat), d.lanes[0].keyframes[1].at);
+    // `zoom` follows `close`: its start a beat on, its end two beats
+    // before the new cut.
+    try testing.expectEqual(@as(i64, 17 * beat), d.lanes[4].keyframes[0].at);
+    try testing.expectEqual(@as(i64, 24 * beat), d.lanes[4].keyframes[1].at);
+}
+
+test "ops: a comment above an edited form survives the edit" {
+    // The `set_keyword` branch: the node keeps its comments.
+    const gpa = testing.allocator;
+    const tied = test_support.tied;
+    const want = try with(
+        gpa,
+        tied,
+        "; the lift\n  (keyframe :at (start lift) :value 1)",
+        "; the lift\n  (keyframe :at (start lift 1b) :value 1)",
+    );
+    defer gpa.free(want);
+    try expectEdited(tied, .{ .retime = .{
+        .sel = .{ .lanes = &.{"glow"}, .kinds = .keyframes, .range = .{ 4 * beat, 4 * beat + 1 } },
+        .delta = beat,
+    } }, want);
+}
+
+test "ops: both branches of a move write the same relation" {
+    // The same offset spelled by the in-place `set_keyword` and by the
+    // remove-and-insert rebuild: `(start a 0.5b)` keeps its slot while the
+    // child after it sits at 0.5b, and has to be relocated when that child
+    // sits at 0.4b. The relation comes out of one writer either way.
+    const gpa = testing.allocator;
+    const relocated = test_support.relocated;
+    const narrower = try with(
+        gpa,
+        relocated,
+        "(keyframe :at 0.5b :value 0))",
+        "(keyframe :at 0.4b :value 0))",
+    );
+    defer gpa.free(narrower);
+    const on_landmark = 1 * beat;
+    const sel: Select.Select = .{
+        .lanes = &.{"mix"},
+        .kinds = .keyframes,
+        .range = .{ on_landmark, on_landmark + 1 },
+    };
+
+    var fx = try test_support.Fixture.init(gpa, narrower);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{ .sel = sel, .to = beat / 2 } });
+    defer p.deinit();
+    try testing.expect(!p.summary.refused);
+    // One removal and one insert, and the rebuilt form carries the relation.
+    try testing.expectEqual(@as(usize, 2), p.actions.len);
+    const actions = try p.text(gpa);
+    defer gpa.free(actions);
+    try testing.expect(std.mem.indexOf(u8, actions,
+        \\"at":{"$form":"start","$children":[{"$sym":"a"},{"$num":[0.5,"b"]}]}
+    ) != null);
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    try testing.expectEqual(@as(i64, beat / 2), re.doc_().lanes[0].keyframes[1].at);
+    try testing.expectEqual(doc.Edge.start, re.doc_().lanes[0].keyframes[1].at_rel.?.edge);
+
+    // …and the other branch lands the same text, with its comment.
+    const kept = try with(
+        gpa,
+        relocated,
+        "; on the landmark\n  (keyframe :at (start a 1b) :value 1)",
+        "; on the landmark\n  (keyframe :at (start a 0.5b) :value 1)",
+    );
+    defer gpa.free(kept);
+    try expectEdited(relocated, .{ .retime = .{ .sel = sel, .to = beat / 2 } }, kept);
+}
+
+test "ops: a stretch moves a relation's offset as a retime does, and refuses a section it would reverse" {
+    // The first bar doubled: `a` opens a bar later and its dependents are
+    // twice as far from it, each in the unit it was written in.
+    const gpa = testing.allocator;
+    const source: [:0]const u8 =
+        \\(timeline :title "stretched" :length 8bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\
+        \\(section :name a :at 2b :dur 2b)
+        \\
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (start a 1b) :value 1))
+        \\
+        \\(phrase :name riff :length 1bar
+        \\  (lane :name lead :kind notes
+        \\    (note :at 0b :dur 1b :key 60)))
+        \\
+        \\(place :phrase riff :at (start a -0.5b) :repeat 1
+        \\  (bind :lane lead :target riffNotes))
+        \\
+    ;
+    const section = try with(
+        gpa,
+        source,
+        "(section :name a :at 2b :dur 2b)",
+        "(section :name a :at 1bar :dur 1bar)",
+    );
+    defer gpa.free(section);
+    const key = try with(gpa, section, "(start a 1b) :value 1", "(start a 2b) :value 1");
+    defer gpa.free(key);
+    const place = try with(gpa, key, "(start a -0.5b) :repeat 1", "(start a -1b) :repeat 1");
+    defer gpa.free(place);
+    try expectEdited(source, .{ .stretch = .{ .from = 0, .to = 4 * beat, .p = 2, .q = 1 } }, place);
+
+    // `tied` under the same stretch: `lift :until 8b` is fixed while `tag`
+    // moves after it, so `tag` would close before it opens.
+    var fx = try test_support.Fixture.init(gpa, test_support.tied);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .stretch = .{ .from = 0, .to = 2 * beat, .p = 2, .q = 1 },
+    });
+    defer p.deinit();
+    try expectRefusal(&p, .bounds_reversed, fx.doc_().sections[2].until.?.relation.span);
+}
+
+test "ops: quantize lands a relation on the grid by its offset" {
+    // The keyframe half a quarter before `lift` closes: the nearest
+    // quarter line is one before. The one on the cue's eighth tick is
+    // nearest the cue itself, and keeps its unit as it lands on it: `0t`.
+    const gpa = testing.allocator;
+    const tied = test_support.tied;
+    const on_cue = try with(gpa, tied, "(at-cue hit 8t) :value 3", "(at-cue hit 0t) :value 3");
+    defer gpa.free(on_cue);
+    const want = try with(gpa, on_cue, "(end lift -0.5q) :value 2", "(end lift -1q) :value 2");
+    defer gpa.free(want);
+    try expectEdited(tied, .{ .quantize = .{
+        .sel = .{ .lanes = &.{"glow"}, .kinds = .keyframes },
+        .grid = .{ .div = 4 },
+    } }, want);
+}
+
+test "ops: an operation about another kind has nothing to do with placements alone, and skips them in a mix" {
+    const gpa = testing.allocator;
+    var fx = try test_support.Fixture.init(gpa, test_support.tied);
+    defer fx.deinit();
+    const place: Select.Select = .{ .kinds = .{ .place = true } };
+
+    const asks = [_]Op.Op{
+        .{ .revalue = .{ .sel = place, .value = .{ 1, 0, 0, 0 } } },
+        .{ .ease = .{ .sel = place, .ease = "hold" } },
+        .{ .velocity = .{ .sel = place, .vel = 64 } },
+        .{ .transpose = .{ .sel = place, .semitones = 12 } },
+        .{ .split = .{ .sel = place, .at = beat } },
+        .{ .merge = .{ .sel = place } },
+        .{ .duplicate = .{ .sel = place, .delta = beat } },
+        .{ .resize = .{ .sel = place, .dur = beat } },
+    };
+    for (asks) |op| {
+        var p = try plan(gpa, fx.doc_(), &fx.tree, op);
+        defer p.deinit();
+        try expectRefusal(&p, .edit_range_empty, fx.doc_().places[0].span);
+    }
+
+    // Mixed with the keyframes: the same asks act on those and leave the
+    // placement alone, as a keyframe is left alone by a `resize :dur`.
+    const mixed: Select.Select = .{ .kinds = .{ .place = true, .keyframe = true } };
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .revalue = .{
+        .sel = mixed,
+        .value = .{ 1, 0, 0, 0 },
+    } });
+    defer p.deinit();
+    try testing.expect(!p.summary.refused);
+    try testing.expectEqual(@as(usize, 4), p.actions.len);
+
+    var copy = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .duplicate = .{ .sel = mixed, .delta = 4 * beat },
+    });
+    defer copy.deinit();
+    try testing.expect(!copy.summary.refused);
+    var re = try test_support.Reloaded.init(gpa, fx.source, &copy);
+    defer re.deinit();
+    try testing.expectEqual(@as(usize, 1), re.doc_().places.len);
+    try testing.expectEqual(@as(usize, 8), re.doc_().lanes[0].keyframes.len);
+
+    var points = try plan(gpa, fx.doc_(), &fx.tree, .{ .resize = .{ .sel = mixed, .dur = beat } });
+    defer points.deinit();
+    try testing.expect(!points.summary.refused);
+    try testing.expectEqual(@as(usize, 0), points.actions.len);
+}
+
+// ---------------------------------------------------------------------------
+// retarget: a relation re-pointed at another landmark, its offset kept
+// ---------------------------------------------------------------------------
+
+test "ops: retarget re-points a lane's relations and keeps each offset as written" {
+    // `zoom` is written on `close`: its settle on the start, its pullback a
+    // beat before the end. Onto `wide` both landmarks change NAME and
+    // nothing else — the smallest edit there is, a `replace` of the token
+    // — so `(end close -1b)` comes back `(end wide -1b)`.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    const zoom: Select.Select = .{ .lanes = &.{"zoom"} };
+
+    const both = try with(
+        gpa,
+        source,
+        "(lane :name zoom :kind curve :target zoom\n  (keyframe :at (start close) :value 1)\n" ++
+            "  (keyframe :at (end close -1b) :value 2.8 :ease in-out-sine))",
+        "(lane :name zoom :kind curve :target zoom\n  (keyframe :at (start wide) :value 1)\n" ++
+            "  (keyframe :at (end wide -1b) :value 2.8 :ease in-out-sine))",
+    );
+    defer gpa.free(both);
+    try expectEdited(source, .{ .retarget = .{ .sel = zoom, .to = "wide" } }, both);
+
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{ .sel = zoom, .to = "wide" } });
+    defer p.deinit();
+    const actions = try p.text(gpa);
+    defer gpa.free(actions);
+    try testing.expectEqualStrings(
+        \\[
+        \\{"op":"replace","root":13,"path":[0,"at",0],"value":{"$sym":"wide"}},
+        \\{"op":"replace","root":13,"path":[1,"at",0],"value":{"$sym":"wide"}}
+        \\]
+        \\
+    , actions);
+    try testing.expectEqual(@as(u32, 2), p.summary.replaced);
+    try testing.expectEqual(@as(u32, 2), p.summary.targets);
+    try testing.expectEqual(@as(usize, 0), p.diags.items().len);
+    // The document it leaves reads the new landmarks: the settle on
+    // `wide`'s start, the pullback a beat before its end — the offset it
+    // was written with.
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    const keys = re.doc_().lanes[4].keyframes;
+    try testing.expectEqual(@as(i64, 0), keys[0].at);
+    try testing.expectEqual(@as(i64, 15 * beat), keys[1].at);
+    try testing.expectEqualStrings("wide", keys[1].at_rel.?.target);
+    try testing.expectEqual(@as(f64, -1), keys[1].at_rel.?.offset.?.value);
+
+    // With `"edge":"end"` only the pullback is reached. The settle is a
+    // `(start …)`: left alone, neither retargeted nor a literal position.
+    const one = try with(
+        gpa,
+        source,
+        "(keyframe :at (end close -1b) :value 2.8 :ease in-out-sine))",
+        "(keyframe :at (end wide -1b) :value 2.8 :ease in-out-sine))",
+    );
+    defer gpa.free(one);
+    try expectEdited(source, .{ .retarget = .{ .sel = zoom, .to = "wide", .edge = .end } }, one);
+    var only = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+        .sel = zoom,
+        .to = "wide",
+        .edge = .end,
+    } });
+    defer only.deinit();
+    try testing.expectEqual(@as(usize, 1), only.actions.len);
+    try testing.expectEqual(@as(usize, 0), only.diags.items().len);
+}
+
+test "ops: retarget re-points a formula lane's origin inside its expression" {
+    // A formula lane has no content targets; naming the lane is the
+    // question. `hit-time`'s `(at-cue accent)` becomes `(at-cue call)` with
+    // the rest of the lane byte for byte, and `sea-time`'s
+    // `(since (start close))` — the second child of a `(+ …)` — keeps the
+    // `(+ 17 …)` and a comment written inside the expression.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+
+    const cue = try with(
+        gpa,
+        source,
+        ":expr (since (at-cue accent)))",
+        ":expr (since (at-cue call)))",
+    );
+    defer gpa.free(cue);
+    const hit_time: Select.Select = .{ .lanes = &.{"hit-time"} };
+    try expectEdited(source, .{ .retarget = .{ .sel = hit_time, .to = "call" } }, cue);
+
+    const noted = try with(
+        gpa,
+        source,
+        ":expr (+ 17 (since (start close))))",
+        ":expr (+ 17 (since (start close) ; the pullback\n         )))",
+    );
+    defer gpa.free(noted);
+    const moved = try with(
+        gpa,
+        noted,
+        "(start close) ; the pullback",
+        "(start chorus) ; the pullback",
+    );
+    defer gpa.free(moved);
+    const sea_time: Select.Select = .{ .lanes = &.{"sea-time"} };
+    try expectEdited(noted, .{ .retarget = .{ .sel = sea_time, .to = "chorus" } }, moved);
+
+    var fx = try test_support.Fixture.init(gpa, noted);
+    defer fx.deinit();
+    const chorus = Op.Retarget{ .sel = sea_time, .to = "chorus" };
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = chorus });
+    defer p.deinit();
+    const actions = try p.text(gpa);
+    defer gpa.free(actions);
+    try testing.expectEqualStrings(
+        "[\n{\"op\":\"replace\",\"root\":12,\"path\":[\"expr\",1,0,0]," ++
+            "\"value\":{\"$sym\":\"chorus\"}}\n]\n",
+        actions,
+    );
+    try testing.expectEqual(@as(u32, 1), p.summary.targets);
+    try testing.expectEqual(@as(usize, 0), p.diags.items().len);
+
+    // A `range` filters origins by where they resolve: this one is at 16b,
+    // so a window that holds the cue and not the section reaches nothing.
+    var none = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+        .sel = .{ .lanes = &.{"sea-time"}, .range = .{ 0, 16 * beat } },
+        .to = "chorus",
+    } });
+    defer none.deinit();
+    try expectRefusal(&none, .edit_range_empty, fx.doc_().lanes[3].span);
+}
+
+test "ops: retarget reaches a section's :until through kinds, and notes the literal targets" {
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+
+    // `wide` closes where `close` opens; onto the chorus it closes there.
+    const closed = try with(
+        gpa,
+        source,
+        "(section :name wide :at 0b :until (start close))",
+        "(section :name wide :at 0b :until (start chorus))",
+    );
+    defer gpa.free(closed);
+    const first: Select.Select = .{ .kinds = .{ .section = true }, .range = .{ 0, beat } };
+    try expectEdited(source, .{ .retarget = .{ .sel = first, .to = "chorus" } }, closed);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{ .sel = first, .to = "chorus" } });
+    defer p.deinit();
+    const actions = try p.text(gpa);
+    defer gpa.free(actions);
+    try testing.expectEqualStrings(
+        "[\n{\"op\":\"replace\",\"root\":6,\"path\":[\"until\",0]," ++
+            "\"value\":{\"$sym\":\"chorus\"}}\n]\n",
+        actions,
+    );
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    try testing.expectEqual(@as(i64, 24 * beat), re.doc_().sections[0].dur);
+
+    // `shot` holds one keyframe on a literal and one on the chorus: the
+    // first is left alone and COUNTED — a plan note, not a refusal.
+    const shot: Select.Select = .{ .lanes = &.{"shot"} };
+    var mixed = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{ .sel = shot, .to = "wide" } });
+    defer mixed.deinit();
+    try testing.expect(!mixed.summary.refused);
+    try testing.expectEqual(@as(usize, 1), mixed.actions.len);
+    try testing.expectEqual(@as(u32, 2), mixed.summary.targets);
+    const notes = mixed.diags.items();
+    try testing.expectEqual(@as(usize, 1), notes.len);
+    try testing.expectEqual(Diag.Severity.info, notes[0].severity);
+    try testing.expectEqual(Diag.Code.edit_range_empty, notes[0].code);
+    try testing.expect(std.mem.indexOf(u8, notes[0].message, "1 target") != null);
+
+    // …and when NOTHING was retargeted — the one keyframe in range is the
+    // literal — that is `edit_range_empty`, said at the lane.
+    var none = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+        .sel = .{ .lanes = &.{"shot"}, .range = .{ 0, 1 } },
+        .to = "wide",
+    } });
+    defer none.deinit();
+    try expectRefusal(&none, .edit_range_empty, fx.doc_().lanes[0].span);
+    try testing.expect(std.mem.indexOf(u8, none.diags.items()[0].message, "literally") != null);
+
+    // A lane nothing declares names no origin either.
+    var no_lane = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+        .sel = .{ .lanes = &.{"nope"} },
+        .to = "wide",
+    } });
+    defer no_lane.deinit();
+    try expectRefusal(&no_lane, .edit_range_empty, .{ .start = 0, .end = 0 });
+
+    // A relation already naming the landmark is not retargeted: `shot`'s
+    // one relation names the chorus, so nothing is reached but the literal
+    // keyframe — an empty range, said so.
+    var same = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .retarget = .{ .sel = shot, .to = "chorus" },
+    });
+    defer same.deinit();
+    try testing.expectEqual(@as(usize, 0), same.actions.len);
+    try testing.expect(same.summary.refused);
+}
+
+test "ops: retarget to a landmark that is not there is edit_reference_dangling, at the token" {
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+
+    // No section is named `intake` — said at the landmark token of the
+    // first relation the retarget would rewrite, `zoom`'s settle.
+    var section = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+        .sel = .{ .lanes = &.{"zoom"} },
+        .to = "intake",
+    } });
+    defer section.deinit();
+    const settle = fx.doc_().lanes[4].keyframes[0].at_rel.?;
+    try expectRefusal(&section, .edit_reference_dangling, settle.target_span);
+    const said = section.diags.items()[0].message;
+    try testing.expect(std.mem.indexOf(u8, said, "no section is named `intake`") != null);
+    try testing.expect(std.mem.indexOf(u8, said, "(start close)") != null);
+    const token = source[settle.target_span.start..settle.target_span.end];
+    try testing.expectEqualStrings("close", token);
+
+    // No cue has the id `intake`; and `wide` is a SECTION, so it is no
+    // landmark for an at-cue relation either.
+    const hit_time: Select.Select = .{ .lanes = &.{"hit-time"} };
+    for ([_][]const u8{ "intake", "wide" }) |name| {
+        const ask = Op.Retarget{ .sel = hit_time, .to = name };
+        var cue = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = ask });
+        defer cue.deinit();
+        const accent = fx.doc_().lanes[2].origins[0].from;
+        try expectRefusal(&cue, .edit_reference_dangling, accent.target_span);
+        try testing.expect(
+            std.mem.indexOf(u8, cue.diags.items()[0].message, "no cue has the id") != null,
+        );
+    }
+
+    // The refusal is the FIRST relation it would rewrite, in document
+    // order: `tied`'s glow lane names a section that is there, then a cue
+    // that is not.
+    var tied = try test_support.Fixture.init(gpa, test_support.tied);
+    defer tied.deinit();
+    var mixed = try plan(tied.gpa, tied.doc_(), &tied.tree, .{ .retarget = .{
+        .sel = .{ .lanes = &.{"glow"} },
+        .to = "verse",
+    } });
+    defer mixed.deinit();
+    const on_cue = tied.doc_().lanes[0].keyframes[2].at_rel.?;
+    try expectRefusal(&mixed, .edit_reference_dangling, on_cue.target_span);
+
+    // …and the edge filter narrows the question to the kind that IS
+    // there: the two section relations go, and the cue's is not asked.
+    var sections = try plan(tied.gpa, tied.doc_(), &tied.tree, .{ .retarget = .{
+        .sel = .{ .lanes = &.{"glow"} },
+        .to = "verse",
+        .edge = .start,
+    } });
+    defer sections.deinit();
+    try testing.expect(!sections.summary.refused);
+    try testing.expectEqual(@as(usize, 1), sections.actions.len);
+
+    // The first fact is the one said. With `tied`'s cue written on another
+    // cue, everything onto `hit`: `tag`'s closing names a landmark no
+    // section declares, and the cue's own relation would close a circle of
+    // one. Asked together only the missing landmark is said — the circle
+    // follows from asking further, and is not said beside it.
+    const cue_on_cue = try with(
+        gpa,
+        test_support.tied,
+        "(cue :id hit :name \"Hit\" :at (start lift 1b))",
+        \\(cue :id hit :name "Hit" :at (at-cue ping 1b))
+        \\(cue :id ping :name "Ping" :at 3b)
+    );
+    defer gpa.free(cue_on_cue);
+    var chained = try test_support.Fixture.init(gpa, cue_on_cue);
+    defer chained.deinit();
+    const everything: Select.Select = .{ .kinds = .{ .section = true, .cue = true } };
+    var both = try plan(chained.gpa, chained.doc_(), &chained.tree, .{ .retarget = .{
+        .sel = everything,
+        .to = "hit",
+    } });
+    defer both.deinit();
+    const tags_end = chained.doc_().sections[2].until.?.relation;
+    try expectRefusal(&both, .edit_reference_dangling, tags_end.target_span);
+    try testing.expectEqual(@as(usize, 1), both.diags.items().len);
+
+    // …and the circle is real: asked of the cue's relation alone, it is
+    // the refusal.
+    var alone = try plan(chained.gpa, chained.doc_(), &chained.tree, .{ .retarget = .{
+        .sel = everything,
+        .to = "hit",
+        .edge = .at_cue,
+    } });
+    defer alone.deinit();
+    const hit = cueWithId(chained.doc_(), "hit").?;
+    const hits_at = chained.doc_().cues[hit].at_rel.?;
+    try expectRefusal(&alone, .reference_cycle, hits_at.span);
+    try testing.expectEqualStrings(
+        "relations wait on each other in a circle: cue hit → cue hit",
+        alone.diags.items()[0].message,
+    );
+}
+
+test "ops: retarget refuses the rewrite that would put the landmarks on a circle" {
+    // `wide` opens where `close` closes, and `close` closes where the
+    // chorus opens. Re-pointing `close`'s `:until` at `wide` makes each
+    // wait on the other — `close.end` on `wide.start`, `wide.start` on
+    // `close.end` — which no resolver can settle first. The loader's own
+    // code, and its own path: the loop from the relation that closes it,
+    // back round to itself.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    const hooked = try with(
+        gpa,
+        source,
+        "(section :name wide :at 0b :until (start close))",
+        "(section :name wide :at (end close -16b) :until (start close))",
+    );
+    defer gpa.free(hooked);
+    var fx = try test_support.Fixture.init(gpa, hooked);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+        .sel = sectionAt(16 * beat),
+        .to = "wide",
+    } });
+    defer p.deinit();
+    const until = fx.doc_().sections[1].until.?.relation;
+    try expectRefusal(&p, .reference_cycle, until.span);
+    try testing.expectEqualStrings(
+        "relations wait on each other in a circle: close.end → wide.start → close.end",
+        p.diags.items()[0].message,
+    );
+
+    // A relation naming its OWN landmark is a circle of one: `tied`'s
+    // `tag` closes a beat before `lift`, and onto itself it would close
+    // where it closes.
+    var tied = try test_support.Fixture.init(gpa, test_support.tied);
+    defer tied.deinit();
+    var own = try plan(tied.gpa, tied.doc_(), &tied.tree, .{ .retarget = .{
+        .sel = sectionAt(6 * beat),
+        .to = "tag",
+    } });
+    defer own.deinit();
+    const tags_end = tied.doc_().sections[2].until.?.relation;
+    try expectRefusal(&own, .reference_cycle, tags_end.span);
+    try testing.expectEqualStrings(
+        "relations wait on each other in a circle: tag.end → tag.end",
+        own.diags.items()[0].message,
+    );
+
+    // A section that OPENS on a landmark closes a circle the same way:
+    // `tag :at (start lift 2b)` — where it opened — onto itself.
+    const opens = try with(
+        gpa,
+        test_support.tied,
+        "(section :name tag :at 6b :until (end lift -1b))",
+        "(section :name tag :at (start lift 2b) :until (end lift -1b))",
+    );
+    defer gpa.free(opens);
+    var opened = try test_support.Fixture.init(gpa, opens);
+    defer opened.deinit();
+    var start = try plan(opened.gpa, opened.doc_(), &opened.tree, .{ .retarget = .{
+        .sel = sectionAt(6 * beat),
+        .to = "tag",
+        .edge = .start,
+    } });
+    defer start.deinit();
+    try expectRefusal(&start, .reference_cycle, opened.doc_().sections[2].at_rel.?.span);
+    try testing.expectEqualStrings(
+        "relations wait on each other in a circle: tag.start → tag.start",
+        start.diags.items()[0].message,
+    );
+
+    // …and so does a cue written on another: `b` is on `c`, `a` a beat
+    // before `b`; `b` onto `a` makes each wait on the other.
+    const cues: [:0]const u8 =
+        \\(timeline :title "cues" :length 2bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\
+        \\(cue :id a :name "A" :at (at-cue b -1b))
+        \\(cue :id b :name "B" :at (at-cue c 0b))
+        \\(cue :id c :name "C" :at 4b)
+        \\
+    ;
+    var cued = try test_support.Fixture.init(gpa, cues);
+    defer cued.deinit();
+    var cue = try plan(cued.gpa, cued.doc_(), &cued.tree, .{ .retarget = .{
+        .sel = .{ .kinds = .{ .cue = true }, .range = .{ 4 * beat, 4 * beat + 1 } },
+        .to = "a",
+    } });
+    defer cue.deinit();
+    try expectRefusal(&cue, .reference_cycle, cued.doc_().cues[1].at_rel.?.span);
+    try testing.expectEqualStrings(
+        "relations wait on each other in a circle: cue b → cue a → cue b",
+        cue.diags.items()[0].message,
+    );
+}
+
+test "ops: retarget refuses a section it would close before it opens, and a relation off the grid" {
+    const gpa = testing.allocator;
+
+    // `tied`: `tag` closes a beat before `lift` ends. Onto `verse` — which
+    // closes two beats before `tag` opens — it would close before it
+    // opens: the loader's `bounds_reversed`, said at the `:until`, and
+    // nothing else.
+    {
+        var fx = try test_support.Fixture.init(gpa, test_support.tied);
+        defer fx.deinit();
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+            .sel = sectionAt(6 * beat),
+            .to = "verse",
+        } });
+        defer p.deinit();
+        const until = fx.doc_().sections[2].until.?.relation;
+        try expectRefusal(&p, .bounds_reversed, until.span);
+        try testing.expect(std.mem.indexOf(u8, p.diags.items()[0].message, "tag") != null);
+        try testing.expectEqual(@as(usize, 1), p.diags.items().len);
+    }
+
+    // On the design input: `close :until (start chorus)` onto `wide` moves
+    // `close`'s end to the start of the piece, and `zoom`'s pullback —
+    // left as written, a beat before that end — would open before the
+    // timeline. The dependent is refused first, where the loader says it,
+    // and the section that would close early is not said beside it.
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    {
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+            .sel = sectionAt(16 * beat),
+            .to = "wide",
+        } });
+        defer p.deinit();
+        const kept = fx.doc_().lanes[4].keyframes[1].at_rel.?;
+        try expectRefusal(&p, .position_negative, kept.span);
+        try testing.expectEqual(@as(usize, 1), p.diags.items().len);
+    }
+
+    // …and the launch trigger is `(start chorus -1b)`. Onto `wide` its own
+    // written offset would open a beat before the timeline:
+    // `position_negative`, naming the relation it would have written.
+    var early = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+        .sel = .{ .kinds = .{ .place = true } },
+        .to = "wide",
+    } });
+    defer early.deinit();
+    const rel = fx.doc_().places[0].at_rel.?;
+    try expectRefusal(&early, .position_negative, rel.span);
+    try testing.expect(
+        std.mem.indexOf(u8, early.diags.items()[0].message, "(start wide -1b)") != null,
+    );
+}
+
+const crossing: [:0]const u8 =
+    \\(timeline :title "crossing" :length 4bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [3 4])
+    \\(meter-point :at 1bar :sig [4 4])
+    \\
+    \\(section :name a :at 2b :dur 1b)
+    \\(section :name c :at 3b :dur 1b)
+    \\
+    \\(lane :name glow :kind curve
+    \\  (keyframe :at (start a -0.5b) :value 0))
+    \\
+;
+
+test "ops: retarget refuses a beat offset that would leave its meter segment, at the offset" {
+    // A beat offset may not leave the meter segment its anchor sits in.
+    // `a` opens a beat before `[3 4]` gives way to `[4 4]`, so
+    // `(start a -0.5b)` lands inside its own bar; `c` opens ON the change,
+    // and the same half-beat back would reach into the bar before. The
+    // offset is carried as written, so this is the loader's
+    // `offset_unsupported` at the offset token — the token the loader
+    // points at.
+    const gpa = testing.allocator;
+    var fx = try test_support.Fixture.init(gpa, crossing);
+    defer fx.deinit();
+    const glow: Select.Select = .{ .lanes = &.{"glow"} };
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{ .sel = glow, .to = "c" } });
+    defer p.deinit();
+    const rel = fx.doc_().lanes[0].keyframes[0].at_rel.?;
+    try expectRefusal(&p, .offset_unsupported, rel.offset_span);
+    try testing.expect(
+        std.mem.indexOf(u8, p.diags.items()[0].message, "cross a meter change") != null,
+    );
+    try testing.expect(std.mem.indexOf(u8, p.diags.items()[0].message, "(start c -0.5b)") != null);
+
+    // Within the bar it goes through: onto a landmark beside `a`, the same
+    // half-beat back lands in `[3 4]` as it did.
+    const beside = try with(
+        gpa,
+        crossing,
+        "(section :name c :at 3b :dur 1b)",
+        "(section :name c :at 2.5b :dur 0.5b)",
+    );
+    defer gpa.free(beside);
+    const landed = try with(gpa, beside, "(start a -0.5b) :value 0", "(start c -0.5b) :value 0");
+    defer gpa.free(landed);
+    try expectEdited(beside, .{ .retarget = .{ .sel = glow, .to = "c" } }, landed);
+}
+
+test "ops: retarget refuses a dependent it would strand, as a move would" {
+    // `a` opens a beat before `b`, inside `[3 4]`, and a keyframe sits
+    // half a beat before `a`. Re-pointing `a`'s `:at` at `c` — a beat
+    // before it is ON the meter change — carries `a` there, and the
+    // keyframe written against it would reach into the bar before. The
+    // keyframe is left as written, so it is refused where the loader would
+    // say it.
+    const hooked: [:0]const u8 =
+        \\(timeline :title "hooked" :length 4bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [3 4])
+        \\(meter-point :at 1bar :sig [4 4])
+        \\
+        \\(section :name a :at (start b -1b) :dur 1b)
+        \\(section :name b :at 2b :dur 1b)
+        \\(section :name c :at 4b :dur 1b)
+        \\
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (start a -0.5b) :value 0))
+        \\
+    ;
+    const gpa = testing.allocator;
+    var fx = try test_support.Fixture.init(gpa, hooked);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retarget = .{
+        .sel = sectionAt(1 * beat),
+        .to = "c",
+    } });
+    defer p.deinit();
+    const kept = fx.doc_().lanes[0].keyframes[0].at_rel.?;
+    try expectRefusal(&p, .offset_unsupported, kept.offset_span);
+    try testing.expect(
+        std.mem.indexOf(u8, p.diags.items()[0].message, "(start a -0.5b)") != null,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The two the relation-aware move left for later: an origin is a relation
+// too, and so is a copy's position
+// ---------------------------------------------------------------------------
+
+test "ops: a landmark move is refused when an origin it feeds could not follow it" {
+    // `(since (start wide 4b))` is four beats after its landmark, inside
+    // the `[4 4]` the landmark sits in. A beat OFFSET may not leave its
+    // meter segment, so moving `wide` to where those four beats would
+    // cross the change strands the origin — the loader's code, at the
+    // loader's token, before anything is written. Within the segment it
+    // goes through, the origin's text untouched.
+    const sea: [:0]const u8 =
+        \\(timeline :title "sea" :length 8bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(meter-point :at 2bar :sig [3 4])
+        \\
+        \\(section :name wide :at 2b :dur 4b)
+        \\
+        \\(lane :name sea-time :kind formula :target seaBeat
+        \\  :expr (since (start wide 4b)))
+        \\
+    ;
+    const gpa = testing.allocator;
+    const wide = sectionAt(2 * beat);
+    {
+        var fx = try test_support.Fixture.init(gpa, sea);
+        defer fx.deinit();
+        var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{ .sel = wide, .to = 5 * beat } });
+        defer p.deinit();
+        const origin = fx.doc_().lanes[0].origins[0];
+        try expectRefusal(&p, .offset_unsupported, origin.from.offset_span);
+        try testing.expect(
+            std.mem.indexOf(u8, p.diags.items()[0].message, "(start wide 4b)") != null,
+        );
+
+        var near = try plan(gpa, fx.doc_(), &fx.tree, .{
+            .retime = .{ .sel = wide, .to = 3 * beat },
+        });
+        defer near.deinit();
+        try testing.expect(!near.summary.refused);
+        var re = try test_support.Reloaded.init(gpa, fx.source, &near);
+        defer re.deinit();
+        try testing.expectEqual(@as(i64, 7 * beat), re.doc_().lanes[0].origins[0].from_tick);
+        try testing.expect(std.mem.indexOf(u8, re.text(), "(since (start wide 4b))") != null);
+    }
+
+    // Without the offset the origin lands ON its landmark, wherever the
+    // landmark goes: nothing to strand.
+    const bare = try with(gpa, sea, "(since (start wide 4b))", "(since (start wide))");
+    defer gpa.free(bare);
+    var fx = try test_support.Fixture.init(gpa, bare);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, .{ .retime = .{ .sel = wide, .to = 5 * beat } });
+    defer p.deinit();
+    try testing.expect(!p.summary.refused);
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    try testing.expectEqual(@as(i64, 5 * beat), re.doc_().lanes[0].origins[0].from_tick);
+}
+
+test "ops: duplicate keeps a copy's relation, its offset carrying the displacement" {
+    // A copy of `(start close)` two beats later is `(start close 2b)` — the
+    // SAME landmark, with the offset that is the copy's displacement — and
+    // never the literal `18b` a copy used to flatten it to. So the
+    // landmark's own later move carries the copies along. (`close` is
+    // `[16b, 24b)`: its end is the chorus's start.)
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    const zoom: Select.Select = .{ .lanes = &.{"zoom"} };
+    const copied = try with(
+        gpa,
+        source,
+        "  (keyframe :at (start close) :value 1)\n" ++
+            "  (keyframe :at (end close -1b) :value 2.8 :ease in-out-sine))",
+        "  (keyframe :at (start close) :value 1)\n" ++
+            "  (keyframe :at (start close 2b) :value 1)\n" ++
+            "  (keyframe :at (end close -1b) :value 2.8 :ease in-out-sine)\n" ++
+            "  (keyframe :at (end close 1b) :value 2.8 :ease in-out-sine))",
+    );
+    defer gpa.free(copied);
+    try expectEdited(source, .{ .duplicate = .{ .sel = zoom, .delta = 2 * beat } }, copied);
+
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    const copy = Op.Duplicate{ .sel = zoom, .delta = 2 * beat };
+    var first = try plan(gpa, fx.doc_(), &fx.tree, .{ .duplicate = copy });
+    defer first.deinit();
+    const actions = try first.text(gpa);
+    defer gpa.free(actions);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        actions,
+        \\"at":{"$form":"start","$children":[{"$sym":"close"},{"$num":[2,"b"]}]}
+    ) != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        actions,
+        \\"at":{"$form":"end","$children":[{"$sym":"close"},{"$num":[1,"b"]}]}
+    ) != null);
+    var re = try test_support.Reloaded.init(gpa, fx.source, &first);
+    defer re.deinit();
+    const keys = re.doc_().lanes[4].keyframes;
+    try testing.expectEqual(@as(usize, 4), keys.len);
+    try testing.expectEqual(@as(i64, 18 * beat), keys[1].at);
+    try testing.expectEqualStrings("close", keys[1].at_rel.?.target);
+    try testing.expectEqual(@as(f64, 2), keys[1].at_rel.?.offset.?.value);
+    try testing.expectEqual(@as(i64, 25 * beat), keys[3].at);
+    try testing.expectEqualStrings("close", keys[3].at_rel.?.target);
+
+    var map = try doc.fromSjon.mapOf(gpa, re.doc_());
+    defer map.deinit();
+    var cut = try planWith(gpa, re.doc_(), &re.fixture.tree, &map, .{
+        .retime = .{ .sel = sectionAt(16 * beat), .delta = beat },
+    });
+    defer cut.deinit();
+    var again = try test_support.Reloaded.init(gpa, re.applied.text, &cut);
+    defer again.deinit();
+    const after = again.doc_().lanes[4].keyframes;
+    try testing.expectEqual(@as(i64, 17 * beat), after[0].at);
+    // The copy on `close`'s START went with it, offset and all.
+    try testing.expectEqual(@as(i64, 19 * beat), after[1].at);
+    // …and the copy on its END stayed where the end did: `close` closes
+    // where the chorus opens, which did not move.
+    try testing.expectEqual(@as(i64, 25 * beat), after[3].at);
+
+    // A copy that cannot land is refused as the move would be: the
+    // keyframe half a beat after `a`, one beat later, would be `1.5b` from
+    // `[3 4]` into `[4 4]`.
+    var meters = try test_support.Fixture.init(gpa, test_support.meters);
+    defer meters.deinit();
+    const after_a = 2 * beat + beat / 2;
+    var p = try plan(meters.gpa, meters.doc_(), &meters.tree, .{ .duplicate = .{
+        .sel = .{
+            .lanes = &.{"glow"},
+            .kinds = .keyframes,
+            .range = .{ after_a, after_a + 1 },
+        },
+        .delta = beat,
+    } });
+    defer p.deinit();
+    try expectRefusal(
+        &p,
+        .offset_unsupported,
+        meters.doc_().lanes[0].keyframes[1].at_rel.?.offset_span,
+    );
+}
+// ---------------------------------------------------------------------------
+// rename: a name, and every reference to it
+// ---------------------------------------------------------------------------
+
+/// `source` with each pair replaced in turn — the expected document of an
+/// edit that touches one name in several places. Each `from` must occur
+/// exactly once in the text it is sought in. The caller frees.
+fn withAll(gpa: std.mem.Allocator, source: []const u8, pairs: []const [2][]const u8) ![:0]u8 {
+    var text = try gpa.dupeZ(u8, source);
+    errdefer gpa.free(text);
+    for (pairs) |pair| {
+        const next = try with(gpa, text, pair[0], pair[1]);
+        gpa.free(text);
+        text = next;
+    }
+    return text;
+}
+
+/// Every item of one kind at the tick it was at.
+fn expectAts(comptime T: type, xs: []const T, ys: []const T) !void {
+    try testing.expectEqual(xs.len, ys.len);
+    for (xs, ys) |x, y| try testing.expectEqual(x.at, y.at);
+}
+
+/// Two documents resolve tick for tick: every cue, every placement, and
+/// every lane's notes, keyframes, clips, events and origins — what a
+/// `rename` and a `reorder` must leave alone. Sections are not among them:
+/// a `reorder` changes their order, so they are asked by name
+/// (`expectSameSections`).
+fn expectSameTicks(x: *const doc.Doc, y: *const doc.Doc) !void {
+    try testing.expectEqual(x.cues.len, y.cues.len);
+    for (x.cues, y.cues) |a, b| try testing.expectEqual(a.at, b.at);
+    try testing.expectEqual(x.places.len, y.places.len);
+    for (x.places, y.places) |a, b| try testing.expectEqual(a.at, b.at);
+    try testing.expectEqual(x.lanes.len, y.lanes.len);
+    for (x.lanes, y.lanes) |a, b| {
+        try expectAts(doc.Note, a.notes, b.notes);
+        try expectAts(doc.Keyframe, a.keyframes, b.keyframes);
+        try expectAts(doc.Clip, a.clips, b.clips);
+        try expectAts(doc.Event, a.events, b.events);
+        try testing.expectEqual(a.origins.len, b.origins.len);
+        for (a.origins, b.origins) |p, q| {
+            try testing.expectEqual(p.from_tick, q.from_tick);
+            try testing.expectEqual(p.until_tick, q.until_tick);
+        }
+    }
+}
+
+/// Two documents hold the same sections, whichever way they are declared:
+/// every name at its tick, for as long. Nothing resolves by declaration
+/// order, so a `reorder` must come to exactly this.
+fn expectSameSections(x: *const doc.Doc, y: *const doc.Doc) !void {
+    try testing.expectEqual(x.sections.len, y.sections.len);
+    for (x.sections) |a| {
+        var found = false;
+        for (y.sections) |b| {
+            if (!std.mem.eql(u8, a.name, b.name)) continue;
+            found = true;
+            try testing.expectEqual(a.at, b.at);
+            try testing.expectEqual(a.dur, b.dur);
+        }
+        try testing.expect(found);
+    }
+}
+
+test "ops: rename a section, and every relation naming it — the Tide five writes, and nothing else" {
+    // `close` is named four times — `wide` closes where it opens,
+    // `sea-time` counts beats from its start, `zoom` settles on the start
+    // and pulls back a beat before its end — and declared once. Onto
+    // `intake` those are the five writes: the `:name`, and each landmark
+    // TOKEN replaced where the author wrote it, so every offset and every
+    // byte around them stands.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    const op: Op.Op = .{ .rename = .{ .what = .section, .from = "close", .to = "intake" } };
+    const renamed = try withAll(gpa, source, &.{
+        .{
+            "(section :name wide :at 0b :until (start close))",
+            "(section :name wide :at 0b :until (start intake))",
+        },
+        .{
+            "(section :name close :at 16b :until (start chorus))",
+            "(section :name intake :at 16b :until (start chorus))",
+        },
+        .{ ":expr (+ 17 (since (start close))))", ":expr (+ 17 (since (start intake))))" },
+        .{
+            "  (keyframe :at (start close) :value 1)\n" ++
+                "  (keyframe :at (end close -1b) :value 2.8 :ease in-out-sine))",
+            "  (keyframe :at (start intake) :value 1)\n" ++
+                "  (keyframe :at (end intake -1b) :value 2.8 :ease in-out-sine))",
+        },
+    });
+    defer gpa.free(renamed);
+    try expectEdited(source, op, renamed);
+    try testing.expect(std.mem.indexOf(u8, renamed, "close") == null);
+
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, op);
+    defer p.deinit();
+    const actions = try p.text(gpa);
+    defer gpa.free(actions);
+    try testing.expectEqualStrings(
+        \\[
+        \\{"op":"replace","root":6,"path":["until",0],"value":{"$sym":"intake"}},
+        \\{"op":"set_keyword","root":7,"path":[],"key":"name","value":{"$sym":"intake"}},
+        \\{"op":"replace","root":12,"path":["expr",1,0,0],"value":{"$sym":"intake"}},
+        \\{"op":"replace","root":13,"path":[0,"at",0],"value":{"$sym":"intake"}},
+        \\{"op":"replace","root":13,"path":[1,"at",0],"value":{"$sym":"intake"}}
+        \\]
+        \\
+    , actions);
+    try testing.expectEqual(@as(u32, 1), p.summary.set);
+    try testing.expectEqual(@as(u32, 4), p.summary.replaced);
+    try testing.expectEqual(@as(usize, 0), p.diags.items().len);
+
+    // …and the document it leaves resolves exactly as the one it came from.
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    try expectSameTicks(fx.doc_(), re.doc_());
+    for (fx.doc_().sections, re.doc_().sections) |a, b| {
+        try testing.expectEqual(a.at, b.at);
+        try testing.expectEqual(a.dur, b.dur);
+    }
+    try testing.expectEqualStrings("intake", re.doc_().sections[1].name);
+
+    // A name nothing references is the declaration alone: `wide` is named
+    // by no relation, so renaming it is one write.
+    var alone = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .rename = .{ .what = .section, .from = "wide", .to = "broad" },
+    });
+    defer alone.deinit();
+    try testing.expectEqual(@as(usize, 1), alone.actions.len);
+    try testing.expectEqual(@as(u32, 1), alone.summary.set);
+    try testing.expectEqual(@as(u32, 0), alone.summary.replaced);
+
+    // …and a name no section holds is the refusal it always was.
+    var none = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .rename = .{ .what = .section, .from = "nope", .to = "intake" },
+    });
+    defer none.deinit();
+    try expectRefusal(&none, .edit_range_empty, .{ .start = 0, .end = 0 });
+    try testing.expectEqualStrings(
+        "nothing in this document is a section named nope",
+        none.diags.items()[0].message,
+    );
+}
+
+test "ops: rename a cue by its :id, and the origin that names it — never its display :name" {
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    const op: Op.Op = .{ .rename = .{ .what = .cue, .from = "accent", .to = "downbeat" } };
+    const renamed = try withAll(gpa, source, &.{
+        .{
+            "(cue :id accent :name \"Drum accent\" :at 24b)",
+            "(cue :id downbeat :name \"Drum accent\" :at 24b)",
+        },
+        .{ ":expr (since (at-cue accent)))", ":expr (since (at-cue downbeat)))" },
+    });
+    defer gpa.free(renamed);
+    try expectEdited(source, op, renamed);
+
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    var p = try plan(gpa, fx.doc_(), &fx.tree, op);
+    defer p.deinit();
+    const actions = try p.text(gpa);
+    defer gpa.free(actions);
+    try testing.expectEqualStrings(
+        \\[
+        \\{"op":"set_keyword","root":5,"path":[],"key":"id","value":{"$sym":"downbeat"}},
+        \\{"op":"replace","root":11,"path":["expr",0,0],"value":{"$sym":"downbeat"}}
+        \\]
+        \\
+    , actions);
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    try testing.expectEqualStrings("Drum accent", re.doc_().cues[1].name);
+    try testing.expectEqualStrings("downbeat", re.doc_().lanes[2].origins[0].from.target);
+    try expectSameTicks(fx.doc_(), re.doc_());
+
+    // A cue with no `:id` is a point nothing can name, so its display name
+    // is not a name this operation knows.
+    var plain = try test_support.Fixture.init(gpa, test_support.native);
+    defer plain.deinit();
+    var none = try plan(gpa, plain.doc_(), &plain.tree, .{
+        .rename = .{ .what = .cue, .from = "the drop", .to = "late" },
+    });
+    defer none.deinit();
+    try expectRefusal(&none, .edit_range_empty, .{ .start = 0, .end = 0 });
+    try testing.expectEqualStrings(
+        "nothing in this document is a cue named the drop",
+        none.diags.items()[0].message,
+    );
+}
+
+test "ops: rename a lane, a phrase and a target: the (place …) forms follow too" {
+    // `launch` is a lane of the phrase `jump`, reached by the one bind that
+    // convenes it — the timeline has no lane of the name. Onto `fire` the
+    // lane's `:name` and the bind's `:lane` change, and nothing else.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+    const fire: Op.Op = .{ .rename = .{ .what = .lane, .from = "launch", .to = "fire" } };
+    const lane = try withAll(gpa, source, &.{
+        .{
+            "(lane :name launch :kind events (event :at 0b))",
+            "(lane :name fire :kind events (event :at 0b))",
+        },
+        .{ "(bind :lane launch :target jumpPacket", "(bind :lane fire :target jumpPacket" },
+    });
+    defer gpa.free(lane);
+    try expectEdited(source, fire, lane);
+    var fired = try plan(gpa, fx.doc_(), &fx.tree, fire);
+    defer fired.deinit();
+    const actions = try fired.text(gpa);
+    defer gpa.free(actions);
+    try testing.expectEqualStrings(
+        \\[
+        \\{"op":"set_keyword","root":16,"path":[0],"key":"name","value":{"$sym":"fire"}},
+        \\{"op":"set_keyword","root":17,"path":[0],"key":"lane","value":{"$sym":"fire"}}
+        \\]
+        \\
+    , actions);
+
+    // The phrase, by the placement that convenes it…
+    const hop: Op.Op = .{ .rename = .{ .what = .phrase, .from = "jump", .to = "hop" } };
+    const phrase = try withAll(gpa, source, &.{
+        .{ "(phrase :name jump :length 8b", "(phrase :name hop :length 8b" },
+        .{
+            "(place :phrase jump :at (start chorus -1b) :repeat 3",
+            "(place :phrase hop :at (start chorus -1b) :repeat 3",
+        },
+    });
+    defer gpa.free(phrase);
+    try expectEdited(source, hop, phrase);
+
+    // …and the target, by the bind that writes it.
+    const leap: Op.Op = .{
+        .rename = .{ .what = .target, .from = "jumpPacket", .to = "leapPacket" },
+    };
+    const target = try with(
+        gpa,
+        source,
+        ":target jumpPacket :output packet",
+        ":target leapPacket :output packet",
+    );
+    defer gpa.free(target);
+    try expectEdited(source, leap, target);
+    var leapt = try plan(gpa, fx.doc_(), &fx.tree, leap);
+    defer leapt.deinit();
+    try testing.expectEqual(@as(usize, 1), leapt.actions.len);
+
+    // A target a DECLARED lane and a bind both write: both follow. So do
+    // a phrase lane and its bind, and a phrase and its placement
+    // (`test_support.binds`).
+    var two = try test_support.Fixture.init(gpa, test_support.binds);
+    defer two.deinit();
+    const thud = try withAll(gpa, test_support.binds, &.{
+        .{ "(bind :lane tick :target knock", "(bind :lane tick :target thud" },
+        .{
+            "(lane :name idle :kind curve :target knock",
+            "(lane :name idle :kind curve :target thud",
+        },
+    });
+    defer gpa.free(thud);
+    try expectEdited(test_support.binds, .{
+        .rename = .{ .what = .target, .from = "knock", .to = "thud" },
+    }, thud);
+    var both = try plan(gpa, two.doc_(), &two.tree, .{
+        .rename = .{ .what = .target, .from = "knock", .to = "thud" },
+    });
+    defer both.deinit();
+    try testing.expectEqual(@as(usize, 2), both.actions.len);
+    const tock = try withAll(gpa, test_support.binds, &.{
+        .{ "(lane :name tick :kind events", "(lane :name tock :kind events" },
+        .{ "(bind :lane tick :target knock", "(bind :lane tock :target knock" },
+    });
+    defer gpa.free(tock);
+    try expectEdited(test_support.binds, .{
+        .rename = .{ .what = .lane, .from = "tick", .to = "tock" },
+    }, tock);
+    const blow = try withAll(gpa, test_support.binds, &.{
+        .{ "(phrase :name hit :length 1bar", "(phrase :name blow :length 1bar" },
+        .{ "(place :phrase hit :at 0b", "(place :phrase blow :at 0b" },
+    });
+    defer gpa.free(blow);
+    try expectEdited(test_support.binds, .{
+        .rename = .{ .what = .phrase, .from = "hit", .to = "blow" },
+    }, blow);
+
+    // A timeline lane keeps its clip's convention: the phrase lane of the
+    // same name follows it (`test_support.native`, two writes).
+    var native = try test_support.Fixture.init(gpa, test_support.native);
+    defer native.deinit();
+    var strobe = try plan(gpa, native.doc_(), &native.tree, .{
+        .rename = .{ .what = .lane, .from = "flash", .to = "strobe" },
+    });
+    defer strobe.deinit();
+    try testing.expectEqual(@as(usize, 2), strobe.actions.len);
+}
+
+test "ops: a rename onto a name another form holds is edit_name_taken, at that form" {
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+
+    // A section's `:name` is the landmark every `(start …)` resolves to.
+    var section = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .rename = .{ .what = .section, .from = "close", .to = "chorus" },
+    });
+    defer section.deinit();
+    try expectRefusal(&section, .edit_name_taken, fx.doc_().sections[2].span);
+    try testing.expectEqualStrings(
+        "a section named `chorus` is already declared; a section's :name is the landmark " ++
+            "every (start …) and (end …) resolves to, so two of one name would be two landmarks",
+        section.diags.items()[0].message,
+    );
+
+    // A cue's `:id` is the landmark every `(at-cue …)` resolves to.
+    var cue = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .rename = .{ .what = .cue, .from = "accent", .to = "call" },
+    });
+    defer cue.deinit();
+    try expectRefusal(&cue, .edit_name_taken, fx.doc_().cues[0].span);
+
+    // One phrase's lanes are a namespace of their own: `launch` may not
+    // take its sibling's name.
+    const sibling = fx.doc_().phrases[0].lanes[1].span;
+    var lane = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .rename = .{ .what = .lane, .from = "launch", .to = "return-home" },
+    });
+    defer lane.deinit();
+    try expectRefusal(&lane, .edit_name_taken, sibling);
+    try testing.expectEqualStrings(
+        "phrase `jump` already has a lane named `return-home`; a phrase lane's name is " ++
+            "what its binds resolve by",
+        lane.diags.items()[0].message,
+    );
+
+    // A timeline lane's name is unique across the timeline's lanes.
+    var native = try test_support.Fixture.init(gpa, test_support.native);
+    defer native.deinit();
+    var timeline = try plan(gpa, native.doc_(), &native.tree, .{
+        .rename = .{ .what = .lane, .from = "flash", .to = "glow" },
+    });
+    defer timeline.deinit();
+    try expectRefusal(&timeline, .edit_name_taken, native.doc_().lanes[1].span);
+    try testing.expectEqualStrings(
+        "a lane named `glow` is already declared; a lane's name is unique across the " ++
+            "timeline's lanes",
+        timeline.diags.items()[0].message,
+    );
+
+    // A phrase's `:name`, an anchor's `:id`, and a section against a
+    // pass-through scene — each a cross-ref target, or the name a scene
+    // exports under.
+    const names: [:0]const u8 =
+        \\(timeline :length 4bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(anchor :id song :kind smf :file "x.mid")
+        \\(anchor :id tune :kind smf :file "y.mid")
+        \\(phrase :name a :length 1bar (lane :name x))
+        \\(phrase :name b :length 1bar (lane :name x))
+        \\(section :name intro :at 0b :dur 1b)
+        \\(scene :name verse :at 1b :dur 1b)
+        \\
+    ;
+    var held = try test_support.Fixture.init(gpa, names);
+    defer held.deinit();
+    const d = held.doc_();
+    const Ask = struct { what: Op.Renamed, from: []const u8, to: []const u8, span: Diag.Span };
+    const asks = [_]Ask{
+        .{ .what = .phrase, .from = "a", .to = "b", .span = d.phrases[1].span },
+        .{ .what = .anchor, .from = "song", .to = "tune", .span = d.anchors[1].span },
+        .{ .what = .section, .from = "intro", .to = "verse", .span = d.passthrough[0].span },
+    };
+    for (asks) |ask| {
+        var p = try plan(gpa, d, &held.tree, .{
+            .rename = .{ .what = ask.what, .from = ask.from, .to = ask.to },
+        });
+        defer p.deinit();
+        try expectRefusal(&p, .edit_name_taken, ask.span);
+    }
+
+    // A lane's `:target` is NOT unique — two lanes may drive one — so a
+    // rename onto a name another target holds goes through: `recall`, the
+    // pullback's bind, onto `calm`, which the `rest` lane already writes.
+    var shared = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .rename = .{ .what = .target, .from = "recall", .to = "calm" },
+    });
+    defer shared.deinit();
+    try testing.expectEqual(@as(usize, 1), shared.actions.len);
+    try testing.expectEqual(@as(usize, 0), shared.diags.items().len);
+
+    // …and renaming a form to the name it holds is the no-op it always was.
+    var same = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .rename = .{ .what = .section, .from = "close", .to = "close" },
+    });
+    defer same.deinit();
+    try testing.expectEqual(@as(usize, 5), same.actions.len);
+}
+
+// ---------------------------------------------------------------------------
+// remove: a landmark that relations still name stays
+// ---------------------------------------------------------------------------
+
+test "ops: a landmark relations still name is not removed out from under them" {
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+
+    // Nine relations name `chorus`. Said at the landmark's own form: the
+    // count, then the first of them in document order, each as it is
+    // spelled and the form that holds it.
+    var gone = try plan(gpa, fx.doc_(), &fx.tree, .{ .remove = .{ .sel = sectionAt(24 * beat) } });
+    defer gone.deinit();
+    try expectRefusal(&gone, .edit_reference_in_use, fx.doc_().sections[2].span);
+    try testing.expectEqualStrings(
+        "9 relation(s) still name section `chorus` and would be left pointing at nothing: " ++
+            "(start chorus) on section `close`'s :until; (start chorus) on lane `shot`; " ++
+            "(start chorus) and (start chorus 4b) on lane `release-view`; and 5 more",
+        gone.diags.items()[0].message,
+    );
+
+    // A cue: `hit-time`'s origin is the one relation naming `accent`.
+    const accent: Select.Select = .{
+        .kinds = .{ .cue = true },
+        .range = .{ 24 * beat, 24 * beat + 1 },
+    };
+    var cue = try plan(gpa, fx.doc_(), &fx.tree, .{ .remove = .{ .sel = accent } });
+    defer cue.deinit();
+    try expectRefusal(&cue, .edit_reference_in_use, fx.doc_().cues[1].span);
+    try testing.expectEqualStrings(
+        "1 relation(s) still name cue `accent` and would be left pointing at nothing: " ++
+            "(at-cue accent) in lane `hit-time`'s expression",
+        cue.diags.items()[0].message,
+    );
+
+    // A reference whose own form goes in the same plan does not count —
+    // and one whose form stays does. `a` closes on `b`, and `glow`'s one
+    // keyframe is written on `b`: taking both sections leaves the keyframe.
+    var chained = try test_support.Fixture.init(gpa, test_support.chained);
+    defer chained.deinit();
+    const sections: Select.Select = .{ .kinds = .{ .section = true } };
+    var both = try plan(gpa, chained.doc_(), &chained.tree, .{ .remove = .{ .sel = sections } });
+    defer both.deinit();
+    try expectRefusal(&both, .edit_reference_in_use, chained.doc_().sections[1].span);
+    try testing.expectEqualStrings(
+        "1 relation(s) still name section `b` and would be left pointing at nothing: " ++
+            "(start b) on lane `glow`",
+        both.diags.items()[0].message,
+    );
+    // …with the keyframe in the plan too, nothing is left naming it.
+    const everything: Select.Select = .{ .kinds = .{ .section = true, .keyframe = true } };
+    var all = try plan(gpa, chained.doc_(), &chained.tree, .{ .remove = .{ .sel = everything } });
+    defer all.deinit();
+    try testing.expectEqual(@as(usize, 3), all.actions.len);
+    var re = try test_support.Reloaded.init(gpa, chained.source, &all);
+    defer re.deinit();
+    try testing.expectEqual(@as(usize, 0), re.doc_().sections.len);
+    try testing.expectEqual(@as(usize, 0), re.doc_().lanes[0].keyframes.len);
+
+    // …and where that section is the only thing naming the other, the two
+    // go together with nothing left behind to say: the same ask, on the
+    // document without the keyframe.
+    const pair = try with(
+        gpa,
+        test_support.chained,
+        " :kind curve\n  (keyframe :at (start b) :value 1))\n",
+        " :kind curve)\n",
+    );
+    defer gpa.free(pair);
+    var alone = try test_support.Fixture.init(gpa, pair);
+    defer alone.deinit();
+    var together = try plan(gpa, alone.doc_(), &alone.tree, .{ .remove = .{ .sel = sections } });
+    defer together.deinit();
+    try testing.expect(!together.summary.refused);
+    try testing.expectEqual(@as(usize, 0), together.diags.items().len);
+    var both_gone = try test_support.Reloaded.init(gpa, pair, &together);
+    defer both_gone.deinit();
+    try testing.expectEqual(@as(usize, 0), both_gone.doc_().sections.len);
+
+    // A cue with no `:id`, and a section nothing names, go as they always did.
+    var native = try test_support.Fixture.init(gpa, test_support.native);
+    defer native.deinit();
+    var free = try plan(gpa, native.doc_(), &native.tree, .{ .remove = .{ .sel = .{} } });
+    defer free.deinit();
+    try testing.expect(!free.summary.refused);
+    var plain = try test_support.Reloaded.init(gpa, native.source, &free);
+    defer plain.deinit();
+    try testing.expectEqual(@as(usize, 0), plain.doc_().cues.len);
+    try testing.expectEqual(@as(usize, 0), plain.doc_().sections.len);
+
+    // …and once `retarget` has moved every reference away, the landmark is
+    // removable — planned over the document each edit left, as a host does.
+    // One retarget takes `zoom`'s keyframes and `sea-time`'s origin onto
+    // the chorus; a second takes `wide`'s `:until` there.
+    const dependents: Select.Select = .{ .lanes = &.{ "zoom", "sea-time" } };
+    var moved = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .retarget = .{ .sel = dependents, .to = "chorus" },
+    });
+    defer moved.deinit();
+    try testing.expectEqual(@as(usize, 3), moved.actions.len);
+    var first = try test_support.Reloaded.init(gpa, fx.source, &moved);
+    defer first.deinit();
+    const opening: Select.Select = .{ .kinds = .{ .section = true }, .range = .{ 0, 1 } };
+    var until = try plan(gpa, first.doc_(), &first.fixture.tree, .{
+        .retarget = .{ .sel = opening, .to = "chorus" },
+    });
+    defer until.deinit();
+    try testing.expectEqual(@as(usize, 1), until.actions.len);
+    var second = try test_support.Reloaded.init(gpa, first.applied.text, &until);
+    defer second.deinit();
+    var clear = try plan(gpa, second.doc_(), &second.fixture.tree, .{
+        .remove = .{ .sel = sectionAt(16 * beat) },
+    });
+    defer clear.deinit();
+    try testing.expect(!clear.summary.refused);
+    try testing.expectEqual(@as(usize, 1), clear.actions.len);
+    var last = try test_support.Reloaded.init(gpa, second.applied.text, &clear);
+    defer last.deinit();
+    try testing.expectEqual(@as(usize, 2), last.doc_().sections.len);
+    try testing.expectEqualStrings("chorus", last.doc_().sections[1].name);
+}
+
+// ---------------------------------------------------------------------------
+// reorder: a declaration moved, and every value kept
+// ---------------------------------------------------------------------------
+
+/// A section carrying comments — one on the line above it, one inside it —
+/// the two places a move cannot carry.
+const commented: [:0]const u8 =
+    \\(timeline :title "noted" :length 4bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\
+    \\; where it opens
+    \\(section :name a :at 0b
+    \\  ; and how long
+    \\  :dur 1b)
+    \\
+    \\(section :name b :at 1b :dur 1b)
+    \\
+;
+
+test "ops: reorder moves a section's declaration, and touches nothing else" {
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+
+    // `close` after `chorus`: the declarations read wide, chorus, close.
+    // The moved root stands where the lane after them did, so it takes the
+    // run that led THAT root — the blank line — and the single newline
+    // that led it leaves with the removal (`apply`'s two forest actions:
+    // SJON's `remove_root` and `insert_root`).
+    const after: Op.Op = .{ .reorder = .{ .what = .section, .name = "close", .after = "chorus" } };
+    const moved = try withAll(gpa, source, &.{.{
+        "(section :name close :at 16b :until (start chorus))\n" ++
+            "(section :name chorus :at 24b :until 52b)\n\n(lane :name shot",
+        "(section :name chorus :at 24b :until 52b)\n\n" ++
+            "(section :name close :at 16b :until (start chorus))\n\n(lane :name shot",
+    }});
+    defer gpa.free(moved);
+    try expectEdited(source, after, moved);
+    var p = try plan(gpa, fx.doc_(), &fx.tree, after);
+    defer p.deinit();
+    const actions = try p.text(gpa);
+    defer gpa.free(actions);
+    try testing.expectEqualStrings(
+        \\[
+        \\{"op":"remove_root","index":7},
+        \\{"op":"insert_root","index":8,"value":{"$form":"section","name":{"$sym":"close"},"at":{"$num":[16,"b"]},"until":{"$form":"start","$children":[{"$sym":"chorus"}]}}}
+        \\]
+        \\
+    , actions);
+    try testing.expectEqual(@as(usize, 0), p.diags.items().len);
+    var re = try test_support.Reloaded.init(gpa, fx.source, &p);
+    defer re.deinit();
+    try expectSameTicks(fx.doc_(), re.doc_());
+    try expectSameSections(fx.doc_(), re.doc_());
+
+    // `wide` before `close`, on the document that left: it goes between
+    // the two, and the others keep their order.
+    const before: Op.Op = .{ .reorder = .{ .what = .section, .name = "wide", .before = "close" } };
+    const between = try withAll(gpa, moved, &.{.{
+        "(section :name wide :at 0b :until (start close))\n" ++
+            "(section :name chorus :at 24b :until 52b)\n\n(section :name close",
+        "(section :name chorus :at 24b :until 52b)\n\n" ++
+            "(section :name wide :at 0b :until (start close))\n\n(section :name close",
+    }});
+    defer gpa.free(between);
+    try expectEdited(moved, before, between);
+
+    // Backwards — the index computed in the list the removal leaves, as
+    // forwards is: `close` behind `wide` again, and the document is the
+    // proposal byte for byte.
+    const back: Op.Op = .{ .reorder = .{ .what = .section, .name = "close", .after = "wide" } };
+    try expectEdited(moved, back, source);
+
+    // …and `chorus` to the head of the declarations: the two after it
+    // still close on a name declared below, as a forward reference may.
+    const head: Op.Op = .{ .reorder = .{ .what = .section, .name = "chorus", .before = "wide" } };
+    const led = try withAll(gpa, source, &.{.{
+        "(section :name wide :at 0b :until (start close))\n" ++
+            "(section :name close :at 16b :until (start chorus))\n" ++
+            "(section :name chorus :at 24b :until 52b)\n\n(lane :name shot",
+        "(section :name chorus :at 24b :until 52b)\n" ++
+            "(section :name wide :at 0b :until (start close))\n" ++
+            "(section :name close :at 16b :until (start chorus))\n\n(lane :name shot",
+    }});
+    defer gpa.free(led);
+    try expectEdited(source, head, led);
+
+    // Already there — either side — is no edit; a name no section holds is
+    // said as a rename says it.
+    const stays = [_]Op.Reorder{
+        .{ .what = .section, .name = "close", .before = "chorus" },
+        .{ .what = .section, .name = "close", .after = "wide" },
+        .{ .what = .section, .name = "chorus", .after = "chorus" },
+    };
+    for (stays) |ask| {
+        var same = try plan(gpa, fx.doc_(), &fx.tree, .{ .reorder = ask });
+        defer same.deinit();
+        const span = fx.doc_().sections[if (std.mem.eql(u8, ask.name, "chorus")) 2 else 1].span;
+        try expectRefusal(&same, .edit_range_empty, span);
+        try testing.expectEqualStrings("it is already there", same.diags.items()[0].message);
+    }
+    const unknown = [_]Op.Reorder{
+        .{ .what = .section, .name = "nope", .after = "chorus" },
+        .{ .what = .section, .name = "close", .after = "nope" },
+    };
+    for (unknown) |ask| {
+        var none = try plan(gpa, fx.doc_(), &fx.tree, .{ .reorder = ask });
+        defer none.deinit();
+        try expectRefusal(&none, .edit_range_empty, .{ .start = 0, .end = 0 });
+        try testing.expectEqualStrings(
+            "nothing in this document is a section named nope",
+            none.diags.items()[0].message,
+        );
+    }
+}
+
+test "ops: reorder says the comment it cannot carry — edit_trivia_lost, a warning" {
+    // A root moves as its VALUE, which carries no comments, and the run
+    // that leads it goes with the removal: both comments are lost, said
+    // once at the moved root, and the move goes through. `b` is the last
+    // root, so what was `a` is appended behind it.
+    const gpa = testing.allocator;
+    var fx = try test_support.Fixture.init(gpa, commented);
+    defer fx.deinit();
+    const ask: Op.Op = .{ .reorder = .{ .what = .section, .name = "a", .after = "b" } };
+    var gone = try plan(gpa, fx.doc_(), &fx.tree, ask);
+    defer gone.deinit();
+    try testing.expect(!gone.summary.refused);
+    try testing.expectEqual(@as(usize, 2), gone.actions.len);
+    try testing.expectEqual(@as(usize, 1), gone.diags.items().len);
+    const note = gone.diags.items()[0];
+    try testing.expectEqual(.edit_trivia_lost, note.code);
+    try testing.expectEqual(.warning, note.severity);
+    try testing.expectEqual(fx.doc_().sections[0].span, note.span);
+    try testing.expectEqualStrings(
+        "(section :name a) moves as its value, which carries no comment: one inside it, " ++
+            "or on the lines that lead it, is lost",
+        note.message,
+    );
+    var re = try test_support.Reloaded.init(gpa, fx.source, &gone);
+    defer re.deinit();
+    try testing.expectEqualStrings(
+        \\(timeline :title "noted" :length 4bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\
+        \\(section :name b :at 1b :dur 1b)
+        \\
+        \\(section :name a :at 0b :dur 1b)
+        \\
+    , re.text());
+    try testing.expectEqual(@as(i64, 0), re.doc_().sections[1].at);
+    try testing.expectEqual(@as(i64, beat), re.doc_().sections[1].dur);
+
+    // …and a root with no comment in it or above it moves without a word.
+    const bare = try withAll(gpa, commented, &.{
+        .{ "  ; and how long\n", "" },
+        .{ "; where it opens\n", "" },
+    });
+    defer gpa.free(bare);
+    var plain = try test_support.Fixture.init(gpa, bare);
+    defer plain.deinit();
+    var quiet = try plan(gpa, plain.doc_(), &plain.tree, ask);
+    defer quiet.deinit();
+    try testing.expectEqual(@as(usize, 0), quiet.diags.items().len);
+}
+
+/// Three sections and a comment leading the middle one — the place a moved
+/// root can come to stand under.
+const led_by_comment: [:0]const u8 =
+    \\(timeline :title "led" :length 4bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\
+    \\(section :name a :at 0b :dur 1b)
+    \\
+    \\; where it opens
+    \\(section :name b :at 1b :dur 1b)
+    \\
+    \\(section :name c :at 3b :dur 1b)
+    \\
+;
+
+test "ops: reorder says the comment the moved root comes to stand under" {
+    // The other side of the splice: a root lands AFTER the run that led the
+    // one it stands in front of — the pivot for `before`, the root after it
+    // for `after` — and that run is handed to it. A comment there comes to
+    // introduce the moved declaration instead of its own: the same warning,
+    // at the moved root, and the move goes through.
+    const gpa = testing.allocator;
+    var fx = try test_support.Fixture.init(gpa, led_by_comment);
+    defer fx.deinit();
+    const asks = [_]Op.Reorder{
+        .{ .what = .section, .name = "c", .before = "b" },
+        .{ .what = .section, .name = "c", .after = "a" },
+    };
+    for (asks) |ask| {
+        var moved = try plan(gpa, fx.doc_(), &fx.tree, .{ .reorder = ask });
+        defer moved.deinit();
+        try testing.expect(!moved.summary.refused);
+        try testing.expectEqual(@as(usize, 2), moved.actions.len);
+        try testing.expectEqual(@as(usize, 1), moved.diags.items().len);
+        const note = moved.diags.items()[0];
+        try testing.expectEqual(.edit_trivia_lost, note.code);
+        try testing.expectEqual(.warning, note.severity);
+        try testing.expectEqual(fx.doc_().sections[2].span, note.span);
+        try testing.expectEqualStrings(
+            "(section :name c) comes to stand under the comment that led (section :name b): " ++
+                "a moved root takes the lines above the one it lands in front of",
+            note.message,
+        );
+    }
+
+    // The comment stayed where it was in the text — and now introduces `c`.
+    var settled = try plan(gpa, fx.doc_(), &fx.tree, .{ .reorder = asks[1] });
+    defer settled.deinit();
+    var re = try test_support.Reloaded.init(gpa, fx.source, &settled);
+    defer re.deinit();
+    const under = "; where it opens\n(section :name c";
+    try testing.expect(std.mem.indexOf(u8, re.text(), under) != null);
+
+    // The root that LED with the comment moves last: its own comment is the
+    // one lost (`losesTrivia`), and nothing stands under one — one note.
+    var last = try plan(gpa, fx.doc_(), &fx.tree, .{ .reorder = .{
+        .what = .section,
+        .name = "b",
+        .after = "c",
+    } });
+    defer last.deinit();
+    try testing.expectEqual(@as(usize, 1), last.diags.items().len);
+    try testing.expect(std.mem.indexOf(u8, last.diags.items()[0].message, "is lost") != null);
+
+    // A bare root moved last says nothing at all.
+    var plain = try plan(gpa, fx.doc_(), &fx.tree, .{ .reorder = .{
+        .what = .section,
+        .name = "a",
+        .after = "c",
+    } });
+    defer plain.deinit();
+    try testing.expectEqual(@as(usize, 0), plain.diags.items().len);
+}
+
+test "ops: the Tide headline — Close renamed to Intake with every reference, reordered, every value kept" {
+    // The plan's own sentence: "Rename Close to Intake, retarget
+    // references, reorder its declaration and preserve values." The rename
+    // IS the retargeting — every reference follows the name — and the two
+    // operations are planned one over the document the other left, as a
+    // host does between them.
+    const gpa = testing.allocator;
+    const source = try tide(gpa);
+    defer gpa.free(source);
+    var fx = try test_support.Fixture.init(gpa, source);
+    defer fx.deinit();
+
+    var renamed = try plan(gpa, fx.doc_(), &fx.tree, .{
+        .rename = .{ .what = .section, .from = "close", .to = "intake" },
+    });
+    defer renamed.deinit();
+    var first = try test_support.Reloaded.init(gpa, fx.source, &renamed);
+    defer first.deinit();
+    // …and the renamed document is, byte for byte, the fixture the CLI
+    // golden `edit-tide-reorder` reads (`tools/cli_golden.sh`).
+    const fixture = try readRepo(gpa, "src/cli/testdata/tide-renamed.sjon");
+    defer gpa.free(fixture);
+    try testing.expectEqualStrings(fixture, first.text());
+
+    var moved = try plan(gpa, first.doc_(), &first.fixture.tree, .{
+        .reorder = .{ .what = .section, .name = "intake", .after = "chorus" },
+    });
+    defer moved.deinit();
+    try testing.expect(!moved.summary.refused);
+    try testing.expectEqual(@as(usize, 2), moved.actions.len);
+    try testing.expectEqual(@as(usize, 0), moved.diags.items().len);
+    var final = try test_support.Reloaded.init(gpa, first.applied.text, &moved);
+    defer final.deinit();
+
+    // Every resolved position is what it was: the sections by name, since
+    // their declaration order is the one thing that changed, and
+    // everything else in place.
+    const was: *const doc.Doc = fx.doc_();
+    const now: *const doc.Doc = final.doc_();
+    try testing.expectEqual(was.sections.len, now.sections.len);
+    for (was.sections) |a| {
+        const name = if (std.mem.eql(u8, a.name, "close")) "intake" else a.name;
+        var found = false;
+        for (now.sections) |b| {
+            if (!std.mem.eql(u8, b.name, name)) continue;
+            found = true;
+            try testing.expectEqual(a.at, b.at);
+            try testing.expectEqual(a.dur, b.dur);
+        }
+        try testing.expect(found);
+    }
+    try testing.expectEqualStrings("intake", now.sections[2].name);
+    try expectSameTicks(was, now);
+
+    // …and it exports the absolute twin's score, from the transport on:
+    // the scenes in the new declaration order, and nothing else different.
+    var ex = try export_support.fromText(gpa, final.applied.text);
+    defer ex.deinit();
+    var score = try exporter.exportScore(gpa, &ex.doc, &ex.derived, &.{}, .{});
+    defer score.deinit();
+    const twin_text = try readRepo(gpa, "docs/plans/tide/expected/rename-close.score.sjon");
+    defer gpa.free(twin_text);
+    const got = try fromTransport(gpa, score.text);
+    defer gpa.free(got);
+    const twin = try fromTransport(gpa, twin_text);
+    defer gpa.free(twin);
+    try testing.expectEqualStrings(twin, got);
 }

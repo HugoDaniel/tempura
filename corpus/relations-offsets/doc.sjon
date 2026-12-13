@@ -1,0 +1,23 @@
+; Every offset class this build refuses, each said at its own token:
+; bar, seconds and frames are unsupported units; a beat offset that
+; leaves the meter segment it starts in; a landing before tick 0; a
+; landing past the grid; and a tick offset that is not whole. The legal
+; `q` and `t` offsets around them stay in the document, silent.
+(timeline :length 8bar)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+(meter-point :at 2bar :sig [3 4])
+
+(section :name edge :at 2bar :dur 8b)
+(section :name back :at (start edge -100b) :dur 1b)
+
+(lane :name glow :kind curve
+  (keyframe :at (start edge 1bar) :value 0.0)
+  (keyframe :at (start edge 1s) :value 0.1)
+  (keyframe :at (start edge 1f) :value 0.2)
+  (keyframe :at (start edge -1b) :value 0.3)
+  (keyframe :at (start edge 1.5t) :value 0.4)
+  (keyframe :at (start edge 1e15q) :value 0.5)
+  (keyframe :at (start edge 1q) :value 0.6)
+  (keyframe :at (start edge 7t) :value 0.7))

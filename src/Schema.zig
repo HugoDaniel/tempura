@@ -57,8 +57,10 @@ const Schema = @This();
 /// one is a build defect, not a diagnostic a caller could handle.
 pub const Error = error{OutOfMemory};
 
-/// The timeline vocabulary — plan 02's eight global heads, the three
-/// slot-locals under `lane`, and the `position` kind of plan 03.
+/// The timeline vocabulary — plan 02's eight global heads, `place` beside
+/// them, the three relation forms (`start`, `end`, `at-cue`), the
+/// slot-locals under `lane` and `place`, and the `position` kind of plan
+/// 03.
 pub const tempura_manifest_src: [:0]const u8 = @embedFile("tempura_schema");
 
 /// The hosted `midi/` tier: the SMF file vocabulary, core forms only.
@@ -81,6 +83,174 @@ pub const timeline_manifest_srcs = [_][:0]const u8{
     midi_manifest_src,
     it_manifest_src,
     pacer_manifest_src,
+};
+
+/// Which `:output` members pacer's mirrored manifest advertises TODAY,
+/// derived from its text at compile time — never a list hardcoded here.
+///
+/// A tempura document's `(bind … :output …)` is a promise to a pacer
+/// runtime, and which outputs exist is a property of the manifest a
+/// document is validated against, not of tempura's own vocabulary: the
+/// 0.3.0 mirror declares `packet` and `age`, and a runtime built before
+/// `age` refuses a pack that uses it. `manifestTriggerOutputAdvertised`
+/// is the pure text question; these two constants are its answer for the
+/// embedded copy, so a mirror update moves them with no second edit.
+pub const pacer_trigger_outputs = struct {
+    pub const packet = manifestTriggerOutputAdvertised(pacer_manifest_src, "packet");
+    pub const age = manifestTriggerOutputAdvertised(pacer_manifest_src, "age");
+};
+
+/// Whether `src` — a pacer manifest's TEXT — declares a
+/// `(form :name trigger …)` with a key `output` whose `:type` is a
+/// value-kind whose member-set names `member`.
+///
+/// Pure, allocation-free and comptime-callable: the embedded mirror is
+/// asked at compile time (`pacer_trigger_outputs`) and a unit test can
+/// hand it a manifest that does not advertise `age`. The scan is
+/// token-deep and deliberately narrow — it answers one question about
+/// the repo's own drift-gated mirror, not "parse this manifest".
+pub fn manifestTriggerOutputAdvertised(src: []const u8, member: []const u8) bool {
+    @setEvalBranchQuota(1_000_000);
+    const kind = triggerOutputType(src) orelse return false;
+    return valueKindHasMember(src, kind, member);
+}
+
+/// The value-kind `(form :name trigger …)`'s `:output` key names, or null.
+fn triggerOutputType(src: []const u8) ?[]const u8 {
+    var t: ManifestTokens = .{ .src = src };
+    var depth: usize = 0;
+    var trigger_depth: usize = 0;
+    var in_trigger = false;
+    while (t.next()) |tok| switch (tok.kind) {
+        .open => {
+            depth += 1;
+            if (t.afterOpenIs(&.{ "form", ":name", "trigger" })) {
+                in_trigger = true;
+                trigger_depth = depth;
+            } else if (in_trigger and depth == trigger_depth + 1 and
+                t.afterOpenIs(&.{ "key", ":name", "output" }))
+            {
+                if (t.symbolAfterKey(":type")) |name| return name;
+            }
+        },
+        .close => {
+            if (in_trigger and depth <= trigger_depth) in_trigger = false;
+            depth -|= 1;
+        },
+        else => {},
+    };
+    return null;
+}
+
+/// Whether the value-kind named `kind` declares a `(member :name member …)`
+/// anywhere in its body.
+fn valueKindHasMember(src: []const u8, kind: []const u8, member: []const u8) bool {
+    var t: ManifestTokens = .{ .src = src };
+    var depth: usize = 0;
+    var kind_depth: usize = 0;
+    var in_kind = false;
+    while (t.next()) |tok| switch (tok.kind) {
+        .open => {
+            depth += 1;
+            if (!in_kind and t.afterOpenIs(&.{ "value-kind", ":name", kind })) {
+                in_kind = true;
+                kind_depth = depth;
+            } else if (in_kind and t.afterOpenIs(&.{ "member", ":name", member })) {
+                return true;
+            }
+        },
+        .close => {
+            if (in_kind and depth <= kind_depth) in_kind = false;
+            depth -|= 1;
+        },
+        else => {},
+    };
+    return false;
+}
+
+/// The token scanner `manifestTriggerOutputAdvertised` needs: whitespace
+/// and `;` comments skipped, `(` and `)` told apart, strings taken whole,
+/// everything else a run up to the next delimiter.
+const ManifestTokens = struct {
+    src: []const u8,
+    i: usize = 0,
+
+    const Kind = enum { open, close, atom };
+    const Token = struct { text: []const u8, kind: Kind };
+
+    fn next(self: *ManifestTokens) ?Token {
+        while (self.i < self.src.len) {
+            const c = self.src[self.i];
+            if (c == ' ' or c == '\t' or c == '\r' or c == '\n') {
+                self.i += 1;
+            } else if (c == ';') {
+                while (self.i < self.src.len and self.src[self.i] != '\n') self.i += 1;
+            } else break;
+        }
+        if (self.i >= self.src.len) return null;
+        const start = self.i;
+        switch (self.src[self.i]) {
+            '(' => {
+                self.i += 1;
+                return .{ .text = self.src[start..self.i], .kind = .open };
+            },
+            ')' => {
+                self.i += 1;
+                return .{ .text = self.src[start..self.i], .kind = .close };
+            },
+            '"' => {
+                self.i += 1;
+                while (self.i < self.src.len) : (self.i += 1) {
+                    if (self.src[self.i] == '\\') {
+                        self.i += 1;
+                        continue;
+                    }
+                    if (self.src[self.i] == '"') {
+                        self.i += 1;
+                        break;
+                    }
+                }
+                return .{ .text = self.src[start..@min(self.i, self.src.len)], .kind = .atom };
+            },
+            else => {
+                while (self.i < self.src.len) : (self.i += 1) {
+                    switch (self.src[self.i]) {
+                        ' ', '\t', '\r', '\n', ';', '(', ')', '"' => break,
+                        else => {},
+                    }
+                }
+                return .{ .text = self.src[start..self.i], .kind = .atom };
+            },
+        }
+    }
+
+    /// The tokens right after the `(` the scanner just answered, in
+    /// order, without consuming them.
+    fn afterOpenIs(self: *ManifestTokens, want: []const []const u8) bool {
+        const save = self.i;
+        defer self.i = save;
+        for (want) |w| {
+            const got = self.next() orelse return false;
+            if (got.kind != .atom or !std.mem.eql(u8, got.text, w)) return false;
+        }
+        return true;
+    }
+
+    /// The symbol after a `:key` in the form the scanner just opened,
+    /// without consuming anything.
+    fn symbolAfterKey(self: *ManifestTokens, key: []const u8) ?[]const u8 {
+        const save = self.i;
+        defer self.i = save;
+        while (self.next()) |tok| {
+            if (tok.kind != .atom) return null;
+            if (std.mem.eql(u8, tok.text, key)) {
+                const value = self.next() orelse return null;
+                if (value.kind != .atom) return null;
+                return value.text;
+            }
+        }
+        return null;
+    }
 };
 
 /// The loaded bundle. Borrowed by every `HostResult` built against it.
@@ -228,19 +398,60 @@ test "Schema: the timeline vocabulary is reachable through the bundle" {
     var schema = try load(t_.allocator);
     defer schema.deinit();
 
-    // Plan 02's eight global heads.
+    // Plan 02's eight global heads, `place`, and the three relation forms
+    // beside them: `(start …)`, `(end …)` and `(at-cue …)` are VALUES a
+    // position slot holds, but a keyed value resolves its body against
+    // GLOBAL forms only, so they have to be global to be reachable at all.
     for ([_][]const u8{
-        "timeline", "anchor", "tempo-point", "meter-point",
-        "section",  "cue",    "lane",        "phrase",
+        "timeline", "anchor",     "tempo-point", "meter-point",
+        "section",  "cue",        "lane",        "phrase",
+        "place",    "start",      "end",         "at-cue",
     }) |head| {
         try t_.expect(schema.preloaded.schema.lookupForm(head, null) == .found);
     }
-    // …and `note` / `keyframe` / `clip` are NOT among them: they are
-    // slot-local to `(lane …)`, so the only way to reach one is through
-    // its parent's positional head-set.
-    for ([_][]const u8{ "note", "keyframe", "clip" }) |head| {
+    // …and `note` / `keyframe` / `clip` / `event` / `bind` are NOT among
+    // them: they are slot-local to `(lane …)` and `(place …)`, so the
+    // only way to reach one is through its parent's positional head-set.
+    for ([_][]const u8{ "note", "keyframe", "clip", "event", "bind" }) |head| {
         try t_.expect(schema.preloaded.schema.lookupForm(head, null) != .found);
     }
+}
+
+test "Schema: pacer's mirrored manifest advertises the trigger outputs both ways" {
+    // The one hardcoded-looking claim this slice is allowed: the 0.3.0
+    // mirror declares `packet` (the default, every trigger wrote it
+    // before `:output` existed) and `age` (the scalar projection). A
+    // mirror update that drops one moves the constant the checks take.
+    try t_.expect(pacer_trigger_outputs.packet);
+    try t_.expect(pacer_trigger_outputs.age);
+
+    // The predicate is a question about a TEXT, not about our copy: a
+    // manifest that never mentions `age` answers false, and one with no
+    // trigger form at all answers false for both.
+    const without_age =
+        \\(plugin :name p
+        \\  (value-kind :name trigger-output
+        \\    :underlying symbol
+        \\    :members (member-set
+        \\      (member :name packet :description "the packet")))
+        \\  (form :name trigger
+        \\    (key :name output :type trigger-output :optional true)))
+    ;
+    try t_.expect(manifestTriggerOutputAdvertised(without_age, "packet"));
+    try t_.expect(!manifestTriggerOutputAdvertised(without_age, "age"));
+    try t_.expect(!manifestTriggerOutputAdvertised("(plugin :name bare)", "packet"));
+
+    // …and a key `output` on SOME OTHER form, typed by a kind that has
+    // the member, says nothing about the trigger.
+    const other_kind =
+        \\(plugin :name p
+        \\  (value-kind :name elsewhere
+        \\    :underlying symbol
+        \\    :members (member-set (member :name age :description "x")))
+        \\  (form :name trigger
+        \\    (key :name at :type elsewhere :optional true)))
+    ;
+    try t_.expect(!manifestTriggerOutputAdvertised(other_kind, "age"));
 }
 
 test "Schema: no manifest declares a :version — one spelling of the version, not two" {

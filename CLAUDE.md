@@ -71,8 +71,13 @@ never reorder, retype or remove.
    `tpr_timelinePtr`/`tpr_timeline`), `'TPPH'` (the playhead zone, `tpr_at` and
    `tpr_atTick`) and `'TPDG'` (the diagnostics zone, `tpr_diagPtr`/`tpr_diagLen`).
    Their layouts are pinned by `TprAbi` and tested natively, so a field added in
-   the middle breaks a build rather than a host.
-4. **The `tpr_*` export set** (26 exports, `src/wasm_entry.zig`). Static zones,
+   the middle breaks a build rather than a host. The lists the timeline blob
+   carries ride TLV sections after its fixed header, so a new one — Tide
+   appended `'TCID'`, `'TEND'`, `'TREL'` and `'TPLC'` — goes at the end and
+   never bumps the version; `'TPMP'` (the position map) and `'TPOR'` (its
+   origins companion) are section-blobs by the same rule. The header of
+   `src/TprAbi.zig` is the definition.
+4. **The `tpr_*` export set** (33 exports, `src/wasm_entry.zig`). Static zones,
    no allocator crossing the boundary, a `u32` status per call. Bump
    `tpr_abiVersion` if a contract itself has to change.
 

@@ -1,0 +1,22 @@
+; The lane-children rule and the home rule: an events lane at the
+; timeline's ROOT has no target to write (events_lane_unplaced), an
+; events lane holding a note and a notes lane holding an event are each
+; lane_children_mixed at the offending child. The sound placement still
+; loads, so the golden shows what was kept beside what was refused.
+(timeline :title "Place children errors" :length 16b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+
+(lane :name root :kind events (event :at 0b))
+
+(lane :name flash :kind notes
+  (event :at 0b))
+
+(phrase :name jump :length 8b
+  (lane :name launch :kind events
+    (event :at 0b)
+    (note :at 0q :dur 1q :key 36)))
+
+(place :phrase jump :at 0b
+  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))

@@ -19,6 +19,11 @@
 //! (control …)   ; every pacer root, verbatim, comments included
 //! ```
 //!
+//! **A cue is a comment.** pacer has no form for a point, so each cue is
+//! a comment naming the bar it sits in — and, when the cue carries an
+//! `:id`, the id first: that is the landmark an `(at-cue …)` relation
+//! lands on, and the comment is where a reader of the score meets it.
+//!
 //! **One meter, one transport.** pacer's `(transport …)` carries a
 //! single `:meter`, so the score takes the document's FIRST one. A meter
 //! pacer cannot spell at all (a component past `meter-component`'s 1..16,
@@ -59,10 +64,13 @@ const std = @import("std");
 const testing = std.testing;
 
 const Diag = @import("../Diag.zig");
+const Schema = @import("../Schema.zig");
+const checks = @import("../doc/checks.zig");
 const doc = @import("../doc/doc.zig");
 const time = @import("../time/time.zig");
 
 const lanes = @import("lanes.zig");
+const origins = @import("origins.zig");
 const pos = @import("pos.zig");
 const simplify = @import("simplify.zig");
 
@@ -152,6 +160,99 @@ pub const MapEntry = struct {
     doc: []const Diag.Span,
 };
 
+/// What one document span of an emitted position IS — the companion's
+/// answer to "why is this span here". `none` is a span the exporter does
+/// not label (the transport's points, a pass-through root); it rides only
+/// inside a write another contribution already made worth reading.
+pub const Role = enum(u8) {
+    none,
+    tempo,
+    meter,
+    cue,
+    section,
+    lane,
+    note,
+    keyframe,
+    clip,
+    event,
+    /// The `(place …)` form.
+    placement,
+    /// The `(bind …)` form that decided a placed write's target.
+    binding,
+    /// A `(<edge> …)` form that positioned the write.
+    relation,
+    /// The landmark's own token inside that relation.
+    landmark_token,
+    /// The relation's offset token.
+    offset,
+    /// The form that DECLARES the landmark (a section's or a cue's).
+    landmark,
+};
+
+/// One document span a write came from, and what it is.
+///
+/// `place` names the `(place …)` for a placement, and a legacy clip's
+/// index on its lane for a clip's content. A clip's content has no
+/// `bind` — and neither does a placement's own form, so "no binding" is
+/// not what makes a clip: the roles `placement` and `binding` name a
+/// placement, and any other role with no `bind` is the clip's.
+/// `child` is the item's index among its own kind on the phrase lane and
+/// `repeat` which play of the phrase put it there. `edge` is set on the
+/// four relation roles.
+pub const Contribution = struct {
+    span: Diag.Span,
+    role: Role,
+    edge: ?time.Relations.Edge = null,
+    place: ?u32 = null,
+    bind: ?u32 = null,
+    child: ?u32 = null,
+    repeat: ?u32 = null,
+};
+
+/// One map entry's companion: `entry` indexes `Result.map`, so a
+/// consumer that walks the map looks its write up by entry. A write is
+/// present exactly when it has a labelled contribution; an entry with
+/// nothing to add (the transport's points, a pass-through root) has none.
+pub const Write = struct {
+    entry: u32,
+    contributions: []const Contribution,
+};
+
+/// One end of a formula lane's origin, resolved: where it landed, the
+/// relation it was written as, and the form that declares the landmark.
+pub const Landmark = struct {
+    tick: i64,
+    edge: time.Relations.Edge,
+    /// The whole `(<edge> …)` form.
+    form: Diag.Span,
+    /// The landmark token inside it.
+    target: Diag.Span,
+    /// The offset token; empty when none was written.
+    offset: Diag.Span,
+    /// The `(section …)` or `(cue …)` that declares the landmark. Empty
+    /// only for a document built by hand with no declaration.
+    declaration: Diag.Span,
+};
+
+/// One formula lane's origin as it was emitted. One per lowered origin
+/// of a lane the export emitted — never one for an origin the export
+/// refused or dropped.
+pub const OriginRecord = struct {
+    /// The lane's index in `Doc.lanes`.
+    lane: u32,
+    kind: doc.Origin.Kind,
+    outside: doc.Origin.Outside,
+    from: Landmark,
+    until: ?Landmark = null,
+};
+
+/// The companion: one write per map entry that has something to say, and
+/// one record per emitted origin. Owned by the result's arena.
+pub const Origins = struct {
+    writes: []const Write = &.{},
+    origins: []const OriginRecord = &.{},
+};
+
 /// The score, the report, and what the conversion cost.
 pub const Result = struct {
     /// The emitted text. Empty when a zero length refuses export. Owned by `arena`.
@@ -174,6 +275,11 @@ pub const Result = struct {
     /// own bytes. Text coordinates into `text`; document coordinates into
     /// the text the `Doc` was read from.
     map: []const MapEntry,
+    /// The versioned companion to `map`: what each contributing span is,
+    /// what positioned it, and every origin a formula lane declared.
+    /// Built in the same emission, never a second pass; `'TPMP'`'s bytes
+    /// do not read it.
+    origins: Origins,
     arena: std.heap.ArenaAllocator,
 
     /// Frees the text, the landings and the report, in one call; the value
@@ -197,6 +303,27 @@ pub fn exportScore(
     hints: []const EaseHint,
     opts: Options,
 ) Error!Result {
+    // Which `:output` members the runtime this score targets advertises:
+    // the mirrored pacer manifest, asked here rather than trusted from
+    // the load, because the exporter may be handed a `Doc` nobody
+    // validated.
+    return exportScoreWithOutputs(gpa, d, derived, hints, opts, .{
+        .packet = Schema.pacer_trigger_outputs.packet,
+        .age = Schema.pacer_trigger_outputs.age,
+    });
+}
+
+/// `exportScore` with the supported `:output` set handed in. The public
+/// door asks the mirrored manifest; a test hands a runtime that does not
+/// know `age` and sees the refusal the load would have raised.
+pub fn exportScoreWithOutputs(
+    gpa: Allocator,
+    d: *const doc.Doc,
+    derived: *const derive.Derived,
+    hints: []const EaseHint,
+    opts: Options,
+    outputs: checks.EventOutputs,
+) Error!Result {
     d.invariants();
     derived.invariants();
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -219,10 +346,12 @@ pub fn exportScore(
         .opts = opts,
         .diags = &diags,
         .hints = hints,
+        .outputs = outputs,
     };
 
     try e.chooseMeter();
     try e.planTempo();
+    try e.checkOrigins();
 
     // The BODY is rendered first, because the header comment counts what
     // rendering it found (the roundings, the aggregations, the keys) and
@@ -253,6 +382,7 @@ pub fn exportScore(
         .seconds_mode = e.seconds_mode,
         .landings = try e.landings.toOwnedSlice(arena.allocator()),
         .map = entries,
+        .origins = try e.finishOrigins(),
         .arena = arena,
     };
 }
@@ -261,6 +391,34 @@ pub fn exportScore(
 
 /// One coalesced tempo segment, in pacer's units.
 const TempoForm = struct { tick: i64, bpm: f64 };
+
+/// One document source of an emitted position, before it becomes a
+/// `Contribution` — the same fields, with the span named plainly.
+const Source = struct {
+    span: Diag.Span,
+    role: Role,
+    /// Whether the span is also one of the MAP's `doc` spans. A phrase
+    /// child and the `(place …)` form are (that is what the map already
+    /// said); the relation, its tokens, the declaration and the bind are
+    /// companion-only — adding them to the map would change its bytes.
+    in_map: bool = true,
+    edge: ?time.Relations.Edge = null,
+    place: ?u32 = null,
+    bind: ?u32 = null,
+    child: ?u32 = null,
+    repeat: ?u32 = null,
+};
+
+/// The placement and binding a placed lane's write came from: the two
+/// forms' spans, and their ordinals for the contribution's four facts.
+const Placed = struct {
+    place: u32,
+    bind: u32,
+    span: Diag.Span,
+    bind_span: Diag.Span,
+    /// The placement's own `:at` relation, when it has one.
+    at_rel: ?time.Relations.Relation = null,
+};
 
 /// A half-open range of `map.segments` indices.
 const SegRun = struct { start: usize, end: usize };
@@ -283,6 +441,11 @@ const Emitter = struct {
     opts: Options,
     diags: *Diag.List,
     hints: []const EaseHint,
+    /// Which `:output` members the target runtime advertises.
+    outputs: checks.EventOutputs,
+    /// Whether the score printed a scalar `:output age` trigger, which
+    /// needs pacer 0.3.0 or newer — the header says so once.
+    needs_pacer_030: bool = false,
 
     /// The meter actually emitted.
     n: u8 = 4,
@@ -293,6 +456,11 @@ const Emitter = struct {
     /// Segment 0's bpm, in pacer's units.
     bpm: f64 = 120,
     seconds_mode: bool = false,
+    /// Whether a formula lane's origins have an EXACT lowering in this
+    /// score: beats mode and one beat length throughout. False, every
+    /// origin was refused at its own form and no lane with one is
+    /// emitted (`checkOrigins`).
+    origins_exact: bool = true,
 
     /// The one converter-and-speller; `planTempo` swaps its mode when
     /// the 512 fallback fires, and nothing else in here knows the
@@ -307,6 +475,10 @@ const Emitter = struct {
     /// The position map, in the result's arena: body-relative until
     /// `exportScore` shifts every text span past the header.
     entries: std.ArrayList(MapEntry) = .empty,
+    /// The companion, in the result's arena: built beside `entries` at
+    /// each labelled position, and each formula lane's emitted origins.
+    writes: std.ArrayList(Write) = .empty,
+    origin_records: std.ArrayList(OriginRecord) = .empty,
     /// The `map.segments` range each kept `tempo` form coalesced.
     tempo_runs: []SegRun = &.{},
     /// The transport's `:bpm` run over `map.segments`.
@@ -340,6 +512,17 @@ const Emitter = struct {
             map_entry.text.end += @intCast(header_len);
         }
         return entries;
+    }
+
+    /// The companion, handed out with the result. Its contributions and
+    /// origin records are already the result arena's; this only closes
+    /// the two lists. A write's spans index the DOCUMENT, so the header
+    /// shift `finishMap` applies to text spans does not touch them.
+    fn finishOrigins(self: *Emitter) Error!Origins {
+        return .{
+            .writes = try self.writes.toOwnedSlice(self.arena),
+            .origins = try self.origin_records.toOwnedSlice(self.arena),
+        };
     }
 
     // ---- planning ----
@@ -444,6 +627,60 @@ const Emitter = struct {
         self.scratch_arena.free(planned.runs);
     }
 
+    /// Whether every formula lane's origins have an EXACT lowering, said
+    /// once per origin when they do not. pacer's `beat` is the musical
+    /// beat only in beats mode, and only while every meter segment keeps
+    /// the emitted meter's denominator (a `4/4` → `3/4` change does, a
+    /// `4/4` → `7/8` change does not). Either failure leaves the lane
+    /// unemitted: an unlowered `(since …)` would make pacer refuse the
+    /// whole score.
+    fn checkOrigins(self: *Emitter) Error!void {
+        var any = false;
+        for (self.doc.lanes) |lane| {
+            if (lane.origins.len != 0) any = true;
+        }
+        if (!any) return;
+
+        switch (self.mapper.mode) {
+            .beats => {},
+            .seconds => {
+                self.origins_exact = false;
+                for (self.doc.lanes) |lane| for (lane.origins) |origin| {
+                    try self.diags.add(
+                        .origin_unsupported,
+                        .err,
+                        origin.span,
+                        "this score's positions ride pacer's seconds fallback, where beat is " ++
+                            "not a musical beat",
+                        .{},
+                    );
+                };
+                return;
+            },
+        }
+        const change = self.firstBeatChange() orelse return;
+        self.origins_exact = false;
+        for (self.doc.lanes) |lane| for (lane.origins) |origin| {
+            try self.diags.add(
+                .origin_unsupported,
+                .err,
+                origin.span,
+                "the meter's beat changes length at bar {d} ({d} to {d}); pacer keeps one, " ++
+                    "so a musical origin has no exact lowering here",
+                .{ change.first_bar, self.d, change.d },
+            );
+        };
+    }
+
+    /// The first meter segment whose denominator differs from the emitted
+    /// meter's, or null when every segment keeps it.
+    fn firstBeatChange(self: *const Emitter) ?TimeMap.MeterSeg {
+        for (self.map.meters) |m| {
+            if (m.d != self.d) return m;
+        }
+        return null;
+    }
+
     /// Segments 1.. whose bpm differs from the last KEPT one by more
     /// than `eps`. `eps == 0` is the always-on adjacent-equal collapse.
     /// Each kept form's run starts at its OWN segment and runs to where
@@ -531,6 +768,13 @@ const Emitter = struct {
             };
             try pr(w, "; {s}: {s}\n", .{ label, diag.message });
         }
+        // A scalar `:output age` trigger is 0.3.0's spelling; a score
+        // without one keeps exactly the header it always had.
+        if (self.needs_pacer_030) try pr(
+            w,
+            "; needs pacer 0.3.0 or newer: a scalar :output age trigger has no earlier spelling\n",
+            .{},
+        );
     }
 
     // ---- the forms ----
@@ -576,11 +820,11 @@ const Emitter = struct {
             try pr(w, "(tempo :at ", .{});
             const at = w.buffered().len;
             try self.position(w, form.tick);
-            try self.entry(w, at, spans);
+            try self.entrySources(w, at, try self.roleSources(spans, .tempo));
             try pr(w, " :bpm ", .{});
             const bpm_at = w.buffered().len;
             try bpmText(w, form.bpm);
-            try self.entry(w, bpm_at, spans);
+            try self.entrySources(w, bpm_at, try self.roleSources(spans, .tempo));
             try pr(w, ")\n", .{});
         }
     }
@@ -588,12 +832,27 @@ const Emitter = struct {
     /// A cue is a POINT, and pacer has no form for one — so it is a
     /// comment naming the bar it sits in (plan 08, "Sections → scenes").
     /// The record points at the comment's bytes and at the `(cue …)` node
-    /// the comment came from.
+    /// the comment came from. A cue with an `:id` is a landmark an
+    /// `(at-cue …)` lands on, so the comment names the id first; a cue
+    /// without one reads exactly as it always did.
     fn cues(self: *Emitter, w: *Io.Writer) Error!void {
         for (self.derived.cues, 0..) |c, i| {
             const at = w.buffered().len;
-            try pr(w, "; cue \"{s}\" — bar {d}", .{ c.name, self.map.barOf(c.at).bar });
-            try self.entry(w, at, try self.spanSources(self.doc.cues[i].span));
+            const bar_here = self.map.barOf(c.at).bar;
+            if (self.derived.relations.cues[i].id) |id| {
+                try pr(w, "; cue {s} \"{s}\" — bar {d}", .{ id, c.name, bar_here });
+            } else {
+                try pr(w, "; cue \"{s}\" — bar {d}", .{ c.name, bar_here });
+            }
+            var srcs: std.ArrayList(Source) = .empty;
+            try srcs.append(self.scratch_arena, .{
+                .span = self.doc.cues[i].span,
+                .role = .cue,
+            });
+            if (self.derived.relations.cues[i].at.rel) |r| {
+                try self.relationSources(r, &srcs);
+            }
+            try self.entrySources(w, at, srcs.items);
             try pr(w, "\n", .{});
         }
     }
@@ -608,37 +867,201 @@ const Emitter = struct {
             try pr(w, " :at ", .{});
             const at = w.buffered().len;
             try self.position(w, s.at);
-            try self.entry(w, at, try self.spanSources(span));
+            const start = &self.derived.relations.sections[i].start;
+            var start_srcs: std.ArrayList(Source) = .empty;
+            try start_srcs.append(self.scratch_arena, .{ .span = span, .role = .section });
+            if (start.rel) |r| try self.relationSources(r, &start_srcs);
+            try self.entrySources(w, at, start_srcs.items);
             try pr(w, " :dur ", .{});
             const dur_at = w.buffered().len;
             try self.duration(w, s.at, s.dur);
-            try self.entry(w, dur_at, try self.spanSources(span));
+            const end = &self.derived.relations.sections[i].end;
+            var end_srcs: std.ArrayList(Source) = .empty;
+            try end_srcs.append(self.scratch_arena, .{ .span = span, .role = .section });
+            if (end.rel) |r| try self.relationSources(r, &end_srcs);
+            try self.entrySources(w, dur_at, end_srcs.items);
             try pr(w, ")\n", .{});
         }
     }
 
-    /// One lane at a time, in DOCUMENT order. `Derived.lanes` is one per
-    /// `(lane …)` in that order, so the two walk together.
+    /// Every writer in DOCUMENT order: for each lane position, the
+    /// placements that sit just before it (`lane_offset`), binds in
+    /// binding order, then the declared lane itself. That is the order the
+    /// baseline score has always had, and what makes a placement between
+    /// two lanes print between them.
     fn laneForms(self: *Emitter, w: *Io.Writer) Error!void {
-        for (self.doc.lanes, self.derived.lanes) |*lane, *index| switch (lane.kind) {
-            .notes => try self.triggerForm(w, lane, index),
-            .curve => try self.trackForm(w, lane, index),
-            .query => {
-                const src = lane.query_src orelse continue;
-                try pr(w, "(track :target {s} :pattern {s})\n", .{ lane.target, src });
-            },
-            .formula => {
-                const src = lane.expr_src orelse continue;
-                try pr(w, "(track :target {s} :expr {s})\n", .{ lane.target, src });
-            },
-        };
+        var i: usize = 0;
+        while (i <= self.doc.lanes.len) : (i += 1) {
+            for (self.doc.places, 0..) |place, pi| {
+                if (@as(usize, place.lane_offset) != i) continue;
+                for (place.binds, 0..) |bind, bi| {
+                    const index = self.placedLane(@intCast(pi), @intCast(bi)) orelse continue;
+                    try self.placedForm(w, place, bind, index, @intCast(pi), @intCast(bi));
+                }
+            }
+            if (i == self.doc.lanes.len) break;
+            try self.declaredForm(w, &self.doc.lanes[i], &self.derived.lanes[i], i);
+        }
     }
 
-    fn triggerForm(
+    /// One declared `(lane …)`.
+    fn declaredForm(
         self: *Emitter,
         w: *Io.Writer,
         lane: *const doc.Lane,
         index: *const derive.LaneIndex,
+        lane_index: usize,
+    ) Error!void {
+        switch (lane.kind) {
+            .notes => try self.triggerForm(w, lane.target, lane.span, index, null),
+            .curve => try self.trackForm(w, lane.target, lane.span, lane.range, index, null),
+            .query => {
+                const src = lane.query_src orelse return;
+                try pr(w, "(track :target {s} :pattern {s})\n", .{ lane.target, src });
+            },
+            .formula => try self.formulaForm(w, lane, lane_index),
+            // A loaded document never has a root events lane (the loader
+            // refuses it), and a hand-built one writes nothing: its points
+            // are placed by a `(place …)`. Said rather than dropped in
+            // silence.
+            .events => try self.diags.add(
+                .events_lane_unplaced,
+                .err,
+                lane.span,
+                "the events lane '{s}' is at the timeline's root; point events write through " ++
+                    "the target a (place …) binds them to, so this lane writes nothing",
+                .{lane.name},
+            ),
+        }
+    }
+
+    fn formulaForm(
+        self: *Emitter,
+        w: *Io.Writer,
+        lane: *const doc.Lane,
+        lane_index: usize,
+    ) Error!void {
+        const src = lane.expr_src orelse return;
+        // A lane that never named an origin prints exactly as it always
+        // has. One that named any is lowered, and answers nothing when it
+        // must not be emitted: the load dropped one of its origins (the
+        // form is still in the text) or its window quantized shut.
+        if (lane.origins.len != 0 and !self.origins_exact) return;
+        const lowered = (try origins.lower(
+            self.scratch_arena,
+            lane,
+            &self.mapper,
+            self.diags,
+        )) orelse {
+            if (lane.origins.len == 0 and !lane.origins_dropped) {
+                try pr(w, "(track :target {s} :expr {s})\n", .{ lane.target, src });
+            }
+            return;
+        };
+        try pr(w, "(track :target {s} :expr {s})\n", .{ lane.target, lowered });
+        // The lane was emitted and every origin was lowered: that is the
+        // one condition a record rides on. An origin the load dropped or
+        // the lowering refused has no record, because nothing of it
+        // reached the score.
+        for (lane.origins) |origin| {
+            try self.origin_records.append(self.arena, .{
+                .lane = @intCast(lane_index),
+                .kind = origin.kind,
+                .outside = origin.outside,
+                .from = self.landmarkOf(origin.from, origin.from_tick),
+                .until = if (origin.until) |u|
+                    self.landmarkOf(u, origin.until_tick)
+                else
+                    null,
+            });
+        }
+    }
+
+    /// One resolved relation as the companion's landmark.
+    fn landmarkOf(self: *const Emitter, r: time.Relations.Relation, tick: i64) Landmark {
+        return .{
+            .tick = tick,
+            .edge = r.edge,
+            .form = r.span,
+            .target = r.target_span,
+            .offset = r.offset_span,
+            .declaration = self.declarationSpan(r),
+        };
+    }
+
+    /// The derivation lane one bind of one placement wrote, or null when
+    /// the bind placed nothing (a name the phrase does not declare).
+    fn placedLane(
+        self: *const Emitter,
+        place: u32,
+        bind: u32,
+    ) ?*const derive.LaneIndex {
+        for (self.derived.lanes[self.doc.lanes.len..]) |*index| {
+            if (std.meta.activeTag(index.owner) != .placed) continue;
+            if (index.owner.placed.place == place and index.owner.placed.bind == bind) return index;
+        }
+        return null;
+    }
+
+    /// One bind of a placement: the phrase lane's content, on the bind's
+    /// target, with the placement's span beside each child's.
+    fn placedForm(
+        self: *Emitter,
+        w: *Io.Writer,
+        place: doc.Place,
+        bind: doc.Bind,
+        index: *const derive.LaneIndex,
+        place_index: u32,
+        bind_index: u32,
+    ) Error!void {
+        const placed: Placed = .{
+            .place = place_index,
+            .bind = bind_index,
+            .span = place.span,
+            .bind_span = bind.span,
+            .at_rel = place.at_rel,
+        };
+        switch (index.kind) {
+            .notes => try self.triggerForm(w, bind.target, bind.span, index, placed),
+            .curve => try self.trackForm(
+                w,
+                bind.target,
+                bind.span,
+                self.phraseRange(place.phrase, bind.lane),
+                index,
+                placed,
+            ),
+            .events => try self.eventForms(w, bind, index, placed),
+            // A placement of a computed lane is refused at load and
+            // derives no lane; nothing to print.
+            .query, .formula => {},
+        }
+    }
+
+    /// The `:range` of the phrase lane a bind places — the one fact
+    /// `curveAs` reads off a lane. A missing lane never reaches here: it
+    /// derives no placement lane.
+    fn phraseRange(
+        self: *const Emitter,
+        phrase_name: []const u8,
+        lane_name: []const u8,
+    ) ?[2]f32 {
+        const phrase = self.doc.phraseByName(phrase_name) orelse return null;
+        for (phrase.lanes) |lane| {
+            if (std.mem.eql(u8, lane.name, lane_name)) return lane.range;
+        }
+        return null;
+    }
+
+    /// A notes lane's `(trigger …)` and, with `--velocity`, its `-vel`
+    /// track. `extra` is a placement's span when one placed the content.
+    fn triggerForm(
+        self: *Emitter,
+        w: *Io.Writer,
+        target: []const u8,
+        span: Diag.Span,
+        index: *const derive.LaneIndex,
+        placed: ?Placed,
     ) Error!void {
         // In the RESULT's arena and never freed on its own: the ticks move
         // into the landing below (what the node suite reads back through
@@ -648,51 +1071,202 @@ const Emitter = struct {
         // lane with nothing on it is a lane with no form.
         if (t.ticks.len == 0) return;
         self.aggregated +|= t.aggregated;
-        try self.landings.append(self.arena, .{ .target = lane.target, .ticks = t.ticks });
+        try self.landings.append(self.arena, .{ .target = target, .ticks = t.ticks });
 
         if (t.ticks.len > MAX_ONSETS) try self.diags.add(
             .export_onset_budget,
             .warning,
-            lane.span,
+            span,
             "lane {s} carries {d} onsets, past pacer's parked :at-list cap of {d}; every one of " ++
                 "them is emitted",
-            .{ lane.name, t.ticks.len, MAX_ONSETS },
+            .{ index.name, t.ticks.len, MAX_ONSETS },
         );
 
-        try pr(w, "(trigger :target {s} :at [", .{lane.target});
+        try pr(w, "(trigger :target {s} :at [", .{target});
         for (t.ticks, 0..) |tick, i| {
             if (i != 0) w.writeByte(' ') catch return error.OutOfMemory;
             const at = w.buffered().len;
             try self.pacerPosition(w, tick);
             // The merged set, kept by `lanes.triggers`: every onset this
-            // one event was built from.
-            try self.entry(w, at, t.sourcesAt(i));
+            // one event was built from, each with its origin.
+            try self.entrySources(w, at, try self.triggerSources(t, i, index, placed));
         }
         try pr(w, "])\n", .{});
 
         if (!self.opts.velocity) return;
-        try pr(w, "(track :target {s}-vel\n", .{lane.target});
+        try pr(w, "(track :target {s}-vel\n", .{target});
         for (t.ticks, t.vel, 0..) |tick, vel, i| {
             try pr(w, "  (key :at ", .{});
             const at = w.buffered().len;
             try self.pacerPosition(w, tick);
-            try self.entry(w, at, t.sourcesAt(i));
+            try self.entrySources(w, at, try self.triggerSources(t, i, index, placed));
             try pr(w, " :value {d} :ease hold)", .{@as(f32, @floatFromInt(vel)) / 127.0});
             try pr(w, "{s}\n", .{if (i + 1 == t.ticks.len) ")" else ""});
         }
     }
 
+    /// An events lane's two root-level writers: the idle track that holds
+    /// the target before the first onset, then pacer's native trigger.
+    /// The trigger has NO `:output` for `packet` — the pre-0.3.0 spelling,
+    /// which loads on a 0.2.0 runtime — and `:output age` for `age`.
+    fn eventForms(
+        self: *Emitter,
+        w: *Io.Writer,
+        bind: doc.Bind,
+        index: *const derive.LaneIndex,
+        placed: Placed,
+    ) Error!void {
+        const output = bind.output orelse return;
+        // The exporter asks the manifest itself (`exportScoreWithOutputs`):
+        // a runtime without `age` refuses the score, and neither writer
+        // goes out.
+        if (output == .age and !self.outputs.age) {
+            try self.diags.add(
+                .event_output_unsupported,
+                .err,
+                bind.output_span,
+                "the mirrored pacer manifest does not advertise :output age, so a runtime built " ++
+                    "from it would refuse this score",
+                .{},
+            );
+            return;
+        }
+        const idle = bind.idle orelse return;
+        try self.idleForm(w, bind.target, bind.idle_span, idle, placed);
+
+        const t = try lanes.triggers(self.arena, index.onsets, &self.mapper);
+        if (t.ticks.len == 0) {
+            try self.diags.add(
+                .event_schedule_empty,
+                .warning,
+                bind.span,
+                "the events lane {s} places no onset that survives quantization, so only its " ++
+                    "idle writer is emitted",
+                .{index.name},
+            );
+            return;
+        }
+
+        try self.eventCollision(bind, index, t);
+        try self.landings.append(self.arena, .{ .target = bind.target, .ticks = t.ticks });
+        if (t.ticks.len > MAX_ONSETS) try self.diags.add(
+            .export_onset_budget,
+            .warning,
+            bind.span,
+            "lane {s} carries {d} onsets, past pacer's parked :at-list cap of {d}; every one of " ++
+                "them is emitted",
+            .{ index.name, t.ticks.len, MAX_ONSETS },
+        );
+
+        try pr(w, "(trigger :target {s} :at [", .{bind.target});
+        for (t.ticks, 0..) |tick, i| {
+            if (i != 0) w.writeByte(' ') catch return error.OutOfMemory;
+            const at = w.buffered().len;
+            try self.pacerPosition(w, tick);
+            try self.entrySources(w, at, try self.triggerSources(t, i, index, placed));
+        }
+        if (output == .age) {
+            self.needs_pacer_030 = true;
+            try pr(w, "] :output age)\n", .{});
+        } else {
+            try pr(w, "])\n", .{});
+        }
+    }
+
+    /// The idle writer that stands before an events lane's first onset: a
+    /// track holding one key at 0bar, its value the bind's `:idle` as a
+    /// keyframe prints it. The key's document node is the `:idle` value.
+    fn idleForm(
+        self: *Emitter,
+        w: *Io.Writer,
+        target: []const u8,
+        span: Diag.Span,
+        idle: doc.Idle,
+        placed: Placed,
+    ) Error!void {
+        try pr(w, "(track :target {s}\n  (key :at ", .{target});
+        const at = w.buffered().len;
+        try self.position(w, 0);
+        // The key's node is the bind's `:idle` value, which no role names;
+        // the placement and binding that put it there are what the write
+        // answers.
+        var srcs: std.ArrayList(Source) = .empty;
+        try srcs.append(self.scratch_arena, .{ .span = span, .role = .none });
+        try srcs.append(self.scratch_arena, .{
+            .span = placed.span,
+            .role = .placement,
+            .place = placed.place,
+            .in_map = false,
+        });
+        try srcs.append(self.scratch_arena, .{
+            .span = placed.bind_span,
+            .role = .binding,
+            .place = placed.place,
+            .bind = placed.bind,
+            .in_map = false,
+        });
+        try self.entrySources(w, at, srcs.items);
+        try pr(w, " :value ", .{});
+        try value(w, .{
+            .tick = 0,
+            .value = idle.value,
+            .ncomp = idle.ncomp,
+            .ease = "hold",
+        });
+        try pr(w, " :ease hold))\n", .{});
+    }
+
+    /// `event_collision`, once for the lane, when quantization merged two
+    /// onsets onto one pacer tick: how many, and where the first merge
+    /// landed. Every merged tick keeps every source in the map.
+    fn eventCollision(
+        self: *Emitter,
+        bind: doc.Bind,
+        index: *const derive.LaneIndex,
+        t: lanes.Trigger,
+    ) Error!void {
+        if (t.aggregated == 0) return;
+        var first: i64 = 0;
+        for (t.ticks, 0..) |tick, i| {
+            if (t.sourcesAt(i).len > 1) {
+                first = tick;
+                break;
+            }
+        }
+        const at = try self.spellPacer(first);
+        try self.diags.add(
+            .event_collision,
+            .warning,
+            bind.span,
+            "the events lane {s} merges {d} event(s) onto a tick another already holds; the " ++
+                "first is at {s}, and each fires as one",
+            .{ index.name, t.aggregated, at },
+        );
+    }
+
     fn trackForm(
         self: *Emitter,
         w: *Io.Writer,
-        lane: *const doc.Lane,
+        target: []const u8,
+        span: Diag.Span,
+        range: ?[2]f32,
         index: *const derive.LaneIndex,
+        placed: ?Placed,
     ) Error!void {
-        var c = try lanes.curve(self.scratch_arena, lane, index, self.hints, &self.mapper, .{
-            .eps = self.opts.eps,
-            .ease_linear = self.opts.ease_linear,
-            .no_hints = self.opts.no_hints,
-        }, self.diags);
+        var c = try lanes.curveAs(
+            self.scratch_arena,
+            index,
+            range,
+            span,
+            self.hints,
+            &self.mapper,
+            .{
+                .eps = self.opts.eps,
+                .ease_linear = self.opts.ease_linear,
+                .no_hints = self.opts.no_hints,
+            },
+            self.diags,
+        );
         defer c.deinit(self.scratch_arena);
         if (c.keys.len == 0) return;
 
@@ -704,22 +1278,202 @@ const Emitter = struct {
         if (c.keys.len > self.opts.max_keys_per_track) try self.diags.add(
             .export_key_budget,
             .warning,
-            lane.span,
+            span,
             "lane {s} prints {d} keys, past --max-keys-per-track {d} (pacer holds {d} across " ++
                 "the score)",
-            .{ lane.name, c.keys.len, self.opts.max_keys_per_track, 4096 },
+            .{ index.name, c.keys.len, self.opts.max_keys_per_track, 4096 },
         );
 
-        try pr(w, "(track :target {s}\n", .{lane.target});
+        try pr(w, "(track :target {s}\n", .{target});
         for (c.keys, 0..) |key, i| {
             try pr(w, "  (key :at ", .{});
             const at = w.buffered().len;
             try self.pacerPosition(w, key.tick);
-            try self.entry(w, at, try self.spanSources(c.sources[i]));
+            const role: Role = if (index.bound) .lane else .keyframe;
+            var srcs: std.ArrayList(Source) = .empty;
+            try self.appendPhraseSource(&srcs, c.sources[i], role, c.origins[i], index);
+            try self.appendPlaced(&srcs, placed);
+            try self.entrySources(w, at, srcs.items);
             try pr(w, " :value ", .{});
             try value(w, key);
             try pr(w, " :ease {s}){s}\n", .{ key.ease, if (i + 1 == c.keys.len) ")" else "" });
         }
+    }
+
+    /// The sources of one kept trigger tick: every onset that merged onto
+    /// it, each labelled with its origin, plus the placement and binding
+    /// that decided the target when a `(place …)` did.
+    fn triggerSources(
+        self: *Emitter,
+        t: lanes.Trigger,
+        i: usize,
+        index: *const derive.LaneIndex,
+        placed: ?Placed,
+    ) Error![]const Source {
+        const role: Role = if (index.kind == .events) .event else .note;
+        var srcs: std.ArrayList(Source) = .empty;
+        for (t.sourcesAt(i), t.originsAt(i)) |span, origin| {
+            try self.appendPhraseSource(&srcs, span, role, origin, index);
+        }
+        try self.appendPlaced(&srcs, placed);
+        return srcs.items;
+    }
+
+    /// The placement and binding a placed write came from — the two forms
+    /// that decided where it landed and what it writes.
+    fn appendPlaced(self: *Emitter, out: *std.ArrayList(Source), placed: ?Placed) Error!void {
+        const p = placed orelse return;
+        try out.append(self.scratch_arena, .{
+            .span = p.span,
+            .role = .placement,
+            .place = p.place,
+        });
+        // The `(place …)`'s own `:at`, the form that put the whole write
+        // where it is — companion-only, since the map names the placement
+        // by its form and its child.
+        if (p.at_rel) |r| try self.relationSources(r, out);
+        try out.append(self.scratch_arena, .{
+            .span = p.bind_span,
+            .role = .binding,
+            .place = p.place,
+            .bind = p.bind,
+            .in_map = false,
+        });
+    }
+
+    /// One item's own span, labelled, with what placed it: a `(place …)`'s
+    /// binding and phrase child, a legacy clip's clip index and repeat, or
+    /// (a native item) nothing beyond the item itself. A relation that
+    /// positioned the item, and a legacy clip's own form, follow it.
+    fn appendPhraseSource(
+        self: *Emitter,
+        out: *std.ArrayList(Source),
+        span: Diag.Span,
+        role: Role,
+        origin: derive.Origin,
+        index: *const derive.LaneIndex,
+    ) Error!void {
+        var src: Source = .{ .span = span, .role = role };
+        switch (origin) {
+            .none => {},
+            .clip => |c| {
+                src.place = c.clip;
+                src.child = c.child;
+                src.repeat = c.repeat;
+            },
+            .placed => |p| {
+                src.place = p.place;
+                src.bind = p.bind;
+                src.child = p.child;
+                src.repeat = p.repeat;
+            },
+        }
+        try out.append(self.scratch_arena, src);
+        if (self.relationForSpan(span)) |r| try self.relationSources(r, out);
+        switch (origin) {
+            .clip => |c| {
+                const doc_lane: usize = switch (index.owner) {
+                    .lane => |lane| lane,
+                    .placed => return,
+                };
+                if (c.clip >= self.doc.lanes[doc_lane].clips.len) return;
+                const clip = self.doc.lanes[doc_lane].clips[c.clip];
+                try out.append(self.scratch_arena, .{
+                    .span = clip.span,
+                    .role = .clip,
+                    .place = c.clip,
+                    .in_map = false,
+                });
+                if (clip.at_rel) |r| try self.relationSources(r, out);
+            },
+            .none, .placed => {},
+        }
+    }
+
+    /// The four contributions a relation adds to the write it positioned:
+    /// the form, the landmark's token, the offset's (when one was
+    /// written), and the form that declares the landmark — each with the
+    /// edge it lands on.
+    fn relationSources(
+        self: *Emitter,
+        r: time.Relations.Relation,
+        out: *std.ArrayList(Source),
+    ) Error!void {
+        try out.append(self.scratch_arena, .{
+            .span = r.span,
+            .role = .relation,
+            .edge = r.edge,
+            .in_map = false,
+        });
+        try out.append(self.scratch_arena, .{
+            .span = r.target_span,
+            .role = .landmark_token,
+            .edge = r.edge,
+            .in_map = false,
+        });
+        if (r.offset_span.end > r.offset_span.start) {
+            try out.append(self.scratch_arena, .{
+                .span = r.offset_span,
+                .role = .offset,
+                .edge = r.edge,
+                .in_map = false,
+            });
+        }
+        const decl = self.declarationSpan(r);
+        if (decl.end > decl.start) {
+            try out.append(self.scratch_arena, .{
+                .span = decl,
+                .role = .landmark,
+                .edge = r.edge,
+                .in_map = false,
+            });
+        }
+    }
+
+    /// The relation slot a native item's own span carries, when one
+    /// positioned it — a note's, keyframe's or clip's `:at`. The table is
+    /// the derivation's, so the lookup reads what the resolver settled.
+    fn relationForSpan(self: *const Emitter, span: Diag.Span) ?time.Relations.Relation {
+        for (self.derived.relations.content) |slot| {
+            switch (slot.kind) {
+                .note, .keyframe, .clip => {},
+                .place, .origin_from, .origin_until => continue,
+            }
+            if (slot.span.start == span.start and slot.span.end == span.end) return slot.rel;
+        }
+        return null;
+    }
+
+    /// The form that declares the landmark `r` names: a cue's `:id` for an
+    /// `at-cue`, else the first section of that name — the one the
+    /// resolver settled it against.
+    fn declarationSpan(self: *const Emitter, r: time.Relations.Relation) Diag.Span {
+        if (r.edge.namesCue()) {
+            for (self.doc.cues) |c| {
+                const id = c.id orelse continue;
+                if (std.mem.eql(u8, id, r.target)) return c.span;
+            }
+            return .{ .start = 0, .end = 0 };
+        }
+        for (self.doc.sections) |s| {
+            if (std.mem.eql(u8, s.name, r.target)) return s.span;
+        }
+        return .{ .start = 0, .end = 0 };
+    }
+
+    /// `spans` labelled with one role — a coalesced tempo run's points.
+    fn roleSources(self: *Emitter, spans: []const Diag.Span, role: Role) Error![]const Source {
+        const out = try self.scratch_arena.alloc(Source, spans.len);
+        for (spans, out) |span, *s| s.* = .{ .span = span, .role = role };
+        return out;
+    }
+
+    /// One pacer position as text, for a diagnostic that names a tick.
+    fn spellPacer(self: *Emitter, tick: i64) Error![]const u8 {
+        var buf: [pos.spell_buf_len]u8 = undefined;
+        var fixed = std.Io.Writer.fixed(&buf);
+        self.mapper.spell(&fixed, tick) catch return error.OutOfMemory;
+        return self.scratch_arena.dupe(u8, fixed.buffered());
     }
 
     /// Every pacer root, verbatim, with the comments that rode above it
@@ -786,6 +1540,59 @@ const Emitter = struct {
             .text = .{ .start = @intCast(text_start), .end = @intCast(text_end) },
             .doc = try self.arena.dupe(Diag.Span, doc_spans),
         });
+    }
+
+    /// Record one emitted position with the companion's contributions:
+    /// the map keeps `sources`' non-empty spans (as `entry` would), and
+    /// the companion keeps one `Contribution` per non-empty source. A
+    /// write exists only when some contribution is labelled — an entry
+    /// with nothing to add (role `none` alone) stays out of `writes`.
+    fn entrySources(
+        self: *Emitter,
+        w: *const Io.Writer,
+        text_start: usize,
+        sources: []const Source,
+    ) Error!void {
+        const text_end = w.buffered().len;
+        if (text_end <= text_start) return;
+        var map_spans: usize = 0;
+        var total: usize = 0;
+        for (sources) |s| {
+            if (s.span.end <= s.span.start) continue;
+            total += 1;
+            if (s.in_map) map_spans += 1;
+        }
+        if (map_spans == 0 or total == 0) return;
+        const idx: u32 = @intCast(self.entries.items.len);
+        const docs = try self.arena.alloc(Diag.Span, map_spans);
+        const contribs = try self.arena.alloc(Contribution, total);
+        var d: usize = 0;
+        var c: usize = 0;
+        var labelled = false;
+        for (sources) |s| {
+            if (s.span.end <= s.span.start) continue;
+            if (s.in_map) {
+                docs[d] = s.span;
+                d += 1;
+            }
+            contribs[c] = .{
+                .span = s.span,
+                .role = s.role,
+                .edge = s.edge,
+                .place = s.place,
+                .bind = s.bind,
+                .child = s.child,
+                .repeat = s.repeat,
+            };
+            if (s.role != .none) labelled = true;
+            c += 1;
+        }
+        try self.entries.append(self.arena, .{
+            .text = .{ .start = @intCast(text_start), .end = @intCast(text_end) },
+            .doc = docs,
+        });
+        if (!labelled) return;
+        try self.writes.append(self.arena, .{ .entry = idx, .contributions = contribs });
     }
 
     /// One span as a one-entry slice in the scratch arena, or none when
@@ -928,6 +1735,99 @@ pub fn mapEntriesJson(w: *Io.Writer, map: []const MapEntry) Error!void {
     w.writeByte(']') catch return error.OutOfMemory;
 }
 
+/// The companion as JSON, what `export-score --origins` writes beside a
+/// score: `{"version":1,"writes":[…],"origins":[…]}`. A write's `entry`
+/// indexes the position map the same invocation writes; a contribution
+/// carries its span, its role as a word, the edge on the four relation
+/// roles, and (when it has one) an `origin` object — `placement`, and
+/// `binding` when it is a binding or a `(place …)`'s content, with
+/// `child` and `repeat` for content; or `clip`, `child`, `repeat` for a
+/// legacy clip's. An origin record names its lane, its kind, its outside
+/// rule (`null` for a `since`, which has no window), and each end's tick,
+/// edge, relation token spans and declaration span. No trailing newline; a
+/// file writer adds one.
+pub fn originsJson(w: *Io.Writer, comp: *const Origins) Error!void {
+    try pr(w, "{{\"version\":1,\"writes\":[", .{});
+    for (comp.writes, 0..) |wr, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        try pr(w, "{{\"entry\":{d},\"contributions\":[", .{wr.entry});
+        for (wr.contributions, 0..) |c, j| {
+            if (j != 0) w.writeByte(',') catch return error.OutOfMemory;
+            try pr(w, "{{\"span\":[{d},{d}],\"role\":\"{s}\"", .{
+                c.span.start,
+                c.span.end,
+                @tagName(c.role),
+            });
+            if (c.edge) |e| try pr(w, ",\"edge\":\"{s}\"", .{e.head()});
+            try contributionOriginJson(w, c);
+            w.writeByte('}') catch return error.OutOfMemory;
+        }
+        try pr(w, "]}}", .{});
+    }
+    try pr(w, "],\"origins\":[", .{});
+    for (comp.origins, 0..) |o, i| {
+        if (i != 0) w.writeByte(',') catch return error.OutOfMemory;
+        // Only a `progress` has a window, so only one has an outside rule:
+        // a `since` says `null`, as the document said nothing.
+        try pr(w, "{{\"lane\":{d},\"kind\":\"{s}\",\"outside\":", .{
+            o.lane,
+            @tagName(o.kind),
+        });
+        if (o.kind == .progress) {
+            try pr(w, "\"{s}\"", .{@tagName(o.outside)});
+        } else {
+            try pr(w, "null", .{});
+        }
+        try pr(w, ",\"from\":", .{});
+        try landmarkJson(w, o.from);
+        try pr(w, ",\"until\":", .{});
+        if (o.until) |u| try landmarkJson(w, u) else try pr(w, "null", .{});
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    try pr(w, "]}}", .{});
+}
+
+/// A contribution's four optional facts, as its `origin` object.
+///
+/// "No binding" does not by itself make a clip: a placement's own form
+/// carries its index and no binding, exactly as a legacy clip's content
+/// carries the clip's index and no binding. The two roles that NAME a
+/// placement are what tell them apart.
+fn contributionOriginJson(w: *Io.Writer, c: Contribution) Error!void {
+    const place = c.place orelse return;
+    const names_placement = c.bind != null or c.role == .placement or c.role == .binding;
+    if (names_placement) {
+        if (c.bind) |bind| {
+            try pr(w, ",\"origin\":{{\"placement\":{d},\"binding\":{d}", .{ place, bind });
+        } else {
+            try pr(w, ",\"origin\":{{\"placement\":{d}", .{place});
+        }
+    } else {
+        try pr(w, ",\"origin\":{{\"clip\":{d}", .{place});
+    }
+    if (c.child) |child| try pr(w, ",\"child\":{d}", .{child});
+    if (c.repeat) |repeat| try pr(w, ",\"repeat\":{d}", .{repeat});
+    w.writeByte('}') catch return error.OutOfMemory;
+}
+
+/// One origin end: where it landed, its edge, the relation's three spans
+/// (offset omitted when none was written) and the landmark's declaration.
+fn landmarkJson(w: *Io.Writer, lm: Landmark) Error!void {
+    try pr(w, "{{\"tick\":{d},\"edge\":\"{s}\",\"form\":[{d},{d}]," ++
+        "\"target\":[{d},{d}]", .{
+        lm.tick,
+        lm.edge.head(),
+        lm.form.start,
+        lm.form.end,
+        lm.target.start,
+        lm.target.end,
+    });
+    if (lm.offset.end > lm.offset.start) {
+        try pr(w, ",\"offset\":[{d},{d}]", .{ lm.offset.start, lm.offset.end });
+    }
+    try pr(w, ",\"declaration\":[{d},{d}]}}", .{ lm.declaration.start, lm.declaration.end });
+}
+
 /// `Io.Writer.print` against an allocating sink: the only way it fails
 /// is the allocator's way, and this module's error set says so.
 fn pr(w: *Io.Writer, comptime fmt: []const u8, args: anytype) Error!void {
@@ -981,9 +1881,474 @@ test "score.exportScore: the native golden — plan 08's shape, line for line" {
     try testing.expectEqual(@as(u32, 0), out.counter.rounded);
 }
 
-/// The entry whose text span slices `text_slice` AND one of whose document
-/// spans slices `doc_slice`: the test's one join, so a binding is claimed
-/// by naming both ends.
+/// The Tide cut written with relations: `docs/plans/tide/proposed.sjon`'s
+/// sections, cues and curve lanes, its formula lanes with the literal
+/// expressions of `absolute/baseline.sjon` (a relation inside an `:expr`
+/// is pacer's expression and not a position), and its one phrase placed
+/// by a clip on a landmark, where the design doc has a `(place …)`.
+const tide_relations: [:0]const u8 =
+    \\(timeline :title "Tide" :length 52b :end hold)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(tempo-point :at 16q :qpm 166)
+    \\(meter-point :at 0q :sig [4 4])
+    \\(cue :id call :name "First call" :at 8b)
+    \\(cue :id accent :name "Drum accent" :at 24b)
+    \\(section :name wide :at 0b :until (start close))
+    \\(section :name close :at 16b :until (start chorus))
+    \\(section :name chorus :at 24b :until 52b)
+    \\(lane :name shot :kind curve :target stageLook
+    \\  (keyframe :at 0b :value 0 :ease hold)
+    \\  (keyframe :at (start chorus) :value 1 :ease hold))
+    \\(lane :name call-time :kind formula :target callAge :expr (- beat 8))
+    \\(lane :name hit-time :kind formula :target hitAge :expr (- beat 24))
+    \\(lane :name sea-time :kind formula :target seaBeat :expr (+ 17 (- beat 16)))
+    \\(lane :name zoom :kind curve :target zoom
+    \\  (keyframe :at (start close) :value 1)
+    \\  (keyframe :at (end close -1b) :value 2.8 :ease in-out-sine))
+    \\(lane :name release-view :kind curve :target pullback
+    \\  (keyframe :at (start chorus) :value 0)
+    \\  (keyframe :at (start chorus 4b) :value 1 :ease in-out-sine))
+    \\(lane :name pattern-change :kind curve :target formation
+    \\  (keyframe :at 0b :value 0 :ease hold)
+    \\  (keyframe :at (start chorus 6.5b) :value 1 :ease hold)
+    \\  (keyframe :at (start chorus 14.5b) :value 2 :ease hold))
+    \\(phrase :name jump :length 8b
+    \\  (lane :name launch :kind notes
+    \\    (note :at 0b :dur 0.25b :key 60 :vel 100))
+    \\  (lane :name return-home :kind curve
+    \\    (keyframe :at 0b :value 0 :ease hold)
+    \\    (keyframe :at 5b :value 0 :ease hold)
+    \\    (keyframe :at 7b :value 1 :ease in-out-cubic)))
+    \\(lane :name idle :kind curve :target jumpPacket
+    \\  (keyframe :at 0b :value [0 -1 0 -1] :ease hold))
+    \\(lane :name launch :kind notes :target jumpPacket
+    \\  (clip :phrase jump :at (start chorus -1b) :repeat 3))
+    \\(lane :name return-home :kind curve :target recall
+    \\  (clip :phrase jump :at (start chorus -1b) :repeat 3))
+    \\(lane :name rest :kind curve :target calm
+    \\  (keyframe :at (end chorus -4b) :value 0)
+    \\  (keyframe :at (end chorus -1b) :value 1 :ease in-out-sine))
+;
+
+/// One of the Tide plan's own documents — the literal twin the relation
+/// document above has to export exactly like.
+fn readTide(gpa: Allocator, name: []const u8) ![:0]u8 {
+    const repo_root = @import("build_options").repo_root;
+    const path = try std.fs.path.join(
+        gpa,
+        &.{ repo_root, "docs", "plans", "tide", "absolute", name },
+    );
+    defer gpa.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(1024 * 1024));
+    defer gpa.free(bytes);
+    return gpa.dupeZ(u8, bytes);
+}
+
+/// The first diagnostic of `code` in a result, or null. The exporter's
+/// report also carries its own warnings, so a test asks by code.
+fn diagOf(out: *const Result, code: Diag.Code) ?Diag.Diagnostic {
+    for (out.diags.items()) |d| {
+        if (d.code == code) return d;
+    }
+    return null;
+}
+
+/// A file under the repository root, NUL-terminated — the Tide corpus
+/// document and the expected score the equivalence test reads.
+fn readRepo(gpa: Allocator, rel: []const u8) ![:0]u8 {
+    const repo_root = @import("build_options").repo_root;
+    const path = try std.fs.path.join(gpa, &.{ repo_root, rel });
+    defer gpa.free(path);
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, gpa, .limited(8 << 20));
+    defer gpa.free(bytes);
+    return gpa.dupeZ(u8, bytes);
+}
+
+/// A score from its `(transport …)` on — the two comments above it name
+/// the source file — with the cue comments left out of both.
+fn fromTransport(gpa: Allocator, text: []const u8) ![]u8 {
+    const start = std.mem.indexOf(u8, text, "(transport ").?;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    var rest = text[start..];
+    while (std.mem.indexOfScalar(u8, rest, '\n')) |eol| {
+        const line = rest[0..eol];
+        if (!std.mem.startsWith(u8, line, "; cue ")) {
+            try out.appendSlice(gpa, line);
+            try out.append(gpa, '\n');
+        }
+        rest = rest[eol + 1 ..];
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "score.exportScore: the Tide cut written with relations exports the score its literal twin does" {
+    const gpa = testing.allocator;
+    const source = try readTide(gpa, "baseline.sjon");
+    defer gpa.free(source);
+    var literal = try support.fromText(gpa, source);
+    defer literal.deinit();
+    var related = try support.fromText(gpa, tide_relations);
+    defer related.deinit();
+
+    var a = try exportScore(gpa, &literal.doc, &literal.derived, &.{}, .{});
+    defer a.deinit();
+    var b = try exportScore(gpa, &related.doc, &related.derived, &.{}, .{});
+    defer b.deinit();
+    try testing.expectEqual(@as(usize, 0), b.diags.items().len);
+
+    // The same score, form for form: every position a relation landed on
+    // is the position the literal document wrote — a window's edges, a
+    // keyframe's `:at`, and the clip that places the phrase.
+    const want = try fromTransport(gpa, a.text);
+    defer gpa.free(want);
+    const got = try fromTransport(gpa, b.text);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(want, got);
+
+    // The cue comments differ by exactly what the document gained: each
+    // cue's `:id`, which is the landmark an `(at-cue …)` names.
+    try testing.expect(std.mem.indexOf(u8, a.text, "; cue \"Drum accent\" — bar 6\n") != null);
+    try testing.expect(std.mem.indexOf(u8, b.text, "; cue call \"First call\" — bar 2\n") != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        b.text,
+        "; cue accent \"Drum accent\" — bar 6\n",
+    ) != null);
+}
+
+/// The Tide cut written with slice 2's origins: the same sections and
+/// cues as `corpus/relations-tide/doc.sjon`, with every formula lane
+/// naming a landmark instead of pasting a literal expression.
+const origins_doc: [:0]const u8 =
+    \\(timeline :title "Tide" :length 52b :end hold)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(tempo-point :at 16q :qpm 166)
+    \\(meter-point :at 0q :sig [4 4])
+    \\(cue :id call :name "First call" :at 8b)
+    \\(cue :id accent :name "Drum accent" :at 24b)
+    \\(section :name close :at 16b :until (start chorus))
+    \\(section :name chorus :at 24b :until 52b)
+    \\(lane :name call-time :kind formula :target callAge :expr (since (at-cue call)))
+    \\(lane :name hit-time :kind formula :target hitAge :expr (since (at-cue accent)))
+    \\(lane :name accent-time :kind formula :target accentAge
+    \\  :expr (since (at-cue accent 0.25b)))
+    \\(lane :name sea-time :kind formula :target seaBeat :expr (+ 17 (since (start close))))
+    \\(lane :name push :kind formula :target pushAmt
+    \\  :expr (progress (start close) (end close) :outside clamp))
+    \\(lane :name water :kind formula :target waterAmt
+    \\  :expr (progress (start close) (end close) :outside extend))
+;
+
+test "score.exportScore: origins lower to pacer expressions, byte for byte" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, origins_doc);
+    defer fx.deinit();
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+    for ([_][]const u8{
+        "(track :target callAge :expr (- beat 8))",
+        "(track :target hitAge :expr (- beat 24))",
+        "(track :target accentAge :expr (- beat 24.25))",
+        "(track :target seaBeat :expr (+ 17 (- beat 16)))",
+        "(track :target pushAmt :expr (clamp (/ (- beat 16) 8) 0 1))",
+        "(track :target waterAmt :expr (/ (- beat 16) 8))",
+    }) |line| try testing.expect(std.mem.indexOf(u8, out.text, line) != null);
+
+    // Every origin landed on the lattice and the lowering is the division
+    // itself, so no position was rounded.
+    try testing.expectEqual(@as(u32, 0), out.counter.rounded);
+}
+
+test "score.exportScore: an off-beat origin lowers to the exact quotient, and is 0 there" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa,
+        \\(timeline :length 32b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(section :name close :at 16b :dur 8b)
+        \\(lane :name odd :kind formula :target odd :expr (since (start close 256t)))
+    );
+    defer fx.deinit();
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+
+    // One PACER tick past 16b. The text is the shortest fixed decimal of
+    // pacer's own quotient, so `(- beat N)` is exactly 0 at that tick.
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.text,
+        "(track :target odd :expr (- beat 16.00000555000555))",
+    ) != null);
+    const n: f64 = 16.00000555000555;
+    const tick = @as(f64, @floatFromInt(16 * 180_180 + 1));
+    try testing.expectEqual(tick / 180_180.0, n);
+}
+
+test "score.exportScore: [6 8]'s beat is pacer's beat, so an origin lowers unrounded" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa,
+        \\(timeline :length 12b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [6 8])
+        \\(section :name close :at 3b :dur 3b)
+        \\(lane :name odd :kind formula :target odd :expr (since (start close)))
+    );
+    defer fx.deinit();
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.text,
+        "(track :target odd :expr (- beat 3))",
+    ) != null);
+}
+
+test "score.exportScore: a meter change keeps the beat when only the count moves" {
+    const gpa = testing.allocator;
+    // `[4 4]` to `[3 4]`: a pacer beat is still a quarter, so the
+    // lowering is exact and the lane is emitted.
+    var fx = try support.fromText(gpa,
+        \\(timeline :length 16bar :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(meter-point :at 4bar :sig [3 4])
+        \\(section :name close :at 8b :dur 2b)
+        \\(lane :name odd :kind formula :target odd :expr (since (start close)))
+    );
+    defer fx.deinit();
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.count(.origin_unsupported));
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.text,
+        "(track :target odd :expr (- beat 8))",
+    ) != null);
+}
+
+test "score.exportScore: origin_unsupported — a meter whose beat changes length" {
+    const gpa = testing.allocator;
+    // `[4 4]` to `[7 8]`: an eighth is pacer's beat from bar 4, so a
+    // musical origin has no exact lowering anywhere in the score.
+    const source: [:0]const u8 =
+        \\(timeline :length 16bar :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(meter-point :at 4bar :sig [7 8])
+        \\(section :name close :at 8b :dur 2b)
+        \\(lane :name odd :kind formula :target odd :expr (since (start close)))
+    ;
+    var fx = try support.fromText(gpa, source);
+    defer fx.deinit();
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 1), out.diags.count(.origin_unsupported));
+    try testing.expectEqual(@as(usize, 1), out.diags.count(.export_meter_unsupported));
+    const diag = diagOf(&out, .origin_unsupported).?;
+    try testing.expectEqual(Diag.Severity.err, diag.severity);
+    try testing.expectEqualStrings(
+        "the meter's beat changes length at bar 4 (4 to 8); pacer keeps one, so a musical " ++
+            "origin has no exact lowering here",
+        diag.message,
+    );
+    try testing.expectEqualStrings("(since (start close))", source[
+        diag.span.start..diag.span.end
+    ]);
+    // The lane is not emitted: an unlowered form would make pacer refuse
+    // the whole score.
+    try testing.expect(std.mem.indexOf(u8, out.text, "(track :target odd") == null);
+}
+
+test "score.exportScore: origin_unsupported — the seconds fallback is not a musical beat" {
+    const gpa = testing.allocator;
+    // 600 tempo segments a whole bpm apart fall past pacer's 512, so the
+    // score prints seconds; `beat` is then the transport's own, not the
+    // document's.
+    var fx = try ramped(gpa, 600, 1);
+    defer fx.deinit();
+    const arena = fx.doc.arena.allocator();
+    const list = try arena.alloc(doc.Origin, 1);
+    list[0] = .{
+        .kind = .since,
+        .span = .{ .start = 5, .end = 30 },
+        .from = .{
+            .edge = .start,
+            .target = "close",
+            .offset = null,
+            .span = .{ .start = 0, .end = 0 },
+            .target_span = .{ .start = 0, .end = 0 },
+            .offset_span = .{ .start = 0, .end = 0 },
+        },
+        .from_tick = Grid.TPQ,
+    };
+    fx.doc.lanes[0].kind = .formula;
+    fx.doc.lanes[0].notes = &.{};
+    fx.doc.lanes[0].expr_src = "(since (start close))";
+    fx.doc.lanes[0].origins = list;
+    try reDerive(&fx);
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expect(out.seconds_mode);
+    try testing.expectEqual(@as(usize, 1), out.diags.count(.origin_unsupported));
+    const diag = diagOf(&out, .origin_unsupported).?;
+    try testing.expectEqualStrings(
+        "this score's positions ride pacer's seconds fallback, where beat is not a musical beat",
+        diag.message,
+    );
+    try testing.expectEqual(@as(u32, 5), diag.span.start);
+    try testing.expect(std.mem.indexOf(u8, out.text, "(track :target hit :expr") == null);
+}
+
+test "score.exportScore: a progress whose ends quantize onto one pacer tick is origin_span" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa,
+        \\(timeline :length 32b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(section :name close :at 16b :dur 8b)
+        \\(lane :name push :kind formula :target pushAmt
+        \\  :expr (progress (start close) (start close 1t) :outside clamp))
+    );
+    defer fx.deinit();
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    // The window opens on the grid (one tempura tick apart), so the load
+    // kept it; on pacer's lattice both ends are one tick.
+    try testing.expectEqual(@as(usize, 1), out.diags.count(.origin_span));
+    try testing.expectEqualStrings(
+        "progress needs a window that opens before it closes",
+        out.diags.items()[0].message,
+    );
+    try testing.expect(std.mem.indexOf(u8, out.text, "(track :target pushAmt") == null);
+}
+
+test "score.exportScore: an origin track is a ROOT writer, never inside a scene" {
+    // A formula track writes on every sample from 0; a scene carries a
+    // window. The lowered track therefore sits at the root (column 0),
+    // and it is exactly the `(scene …)` forms that carry windows.
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, origins_doc);
+    defer fx.deinit();
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.text,
+        "\n(track :target pushAmt :expr (clamp (/ (- beat 16) 8) 0 1))\n",
+    ) != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.text,
+        "(scene :name close  :at 4bar :dur 2bar)\n",
+    ) != null);
+
+    var lines = std.mem.splitScalar(u8, out.text, '\n');
+    while (lines.next()) |line| {
+        // A scene line is a window and nothing else; no form that carries
+        // an expression may be nested in one.
+        if (!std.mem.startsWith(u8, line, "(scene ")) continue;
+        try testing.expect(std.mem.indexOf(u8, line, ":expr") == null);
+        try testing.expect(std.mem.indexOf(u8, line, ":dur") != null);
+    }
+}
+
+test "score.exportScore: a formula lane whose origins were all refused is not emitted" {
+    // The loader drops a malformed or dangling origin but keeps the
+    // expression's text; the exporter must not hand pacer a `(since …)`
+    // it cannot read. The load's own diagnostic was the explanation.
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa,
+        \\(timeline :length 4bar :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(section :name close :at 2b :dur 1b)
+        \\(lane :name broken :kind formula :target broken :expr (since (start close)))
+    );
+    defer fx.deinit();
+    // What a load that dropped the origin leaves: the text, no origin,
+    // and the lane saying a form was dropped — the flag the exporter goes
+    // by, since it reads no text of its own.
+    fx.doc.lanes[0].expr_src = "(since (start nowhere))";
+    fx.doc.lanes[0].origins = &.{};
+    fx.doc.lanes[0].origins_dropped = true;
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+    try testing.expect(std.mem.indexOf(u8, out.text, "(track :target broken") == null);
+}
+
+test "score.exportScore: the corpus Tide cut with origins exports the literal twin's score" {
+    // The brief's equivalence: `corpus/relations-tide/doc.sjon` with its
+    // three formula lanes rewritten as origins must export what
+    // `absolute/baseline.sjon` exports — the expected score, cue comments
+    // aside. This is the whole slice end to end: read, land, lower.
+    const gpa = testing.allocator;
+    const corpus = try readRepo(gpa, "corpus/relations-tide/doc.sjon");
+    defer gpa.free(corpus);
+    var text: []u8 = try gpa.dupe(u8, corpus);
+    const rewrites = [_][2][]const u8{
+        .{ ":expr (- beat 8)", ":expr (since (at-cue call))" },
+        .{ ":expr (- beat 24)", ":expr (since (at-cue accent))" },
+        .{ ":expr (+ 17 (- beat 16))", ":expr (+ 17 (since (start close)))" },
+    };
+    for (rewrites) |pair| {
+        const next = try std.mem.replaceOwned(u8, gpa, text, pair[0], pair[1]);
+        gpa.free(text);
+        text = next;
+    }
+    defer gpa.free(text);
+    const source = try gpa.dupeZ(u8, text);
+    defer gpa.free(source);
+
+    var fx = try support.fromText(gpa, source);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+
+    const expected = try readRepo(gpa, "docs/plans/tide/expected/baseline.score.sjon");
+    defer gpa.free(expected);
+    const want = try fromTransport(gpa, expected);
+    defer gpa.free(want);
+    const got = try fromTransport(gpa, out.text);
+    defer gpa.free(got);
+    try testing.expectEqualStrings(want, got);
+}
+
+test "score.exportScore: a formula lane with no origin takes the old path unchanged" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa,
+        \\(timeline :length 4bar :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(lane :name pulse :kind formula :target pulse :expr (sin beat))
+    );
+    defer fx.deinit();
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.text,
+        "(track :target pulse :expr (sin beat))",
+    ) != null);
+}
+
+
 fn expectBound(
     out: *const Result,
     src: []const u8,
@@ -1759,4 +3124,557 @@ test "score.exportScore: the explicit one-bar identity exports without an error"
         out.text,
         "(transport :bpm 60 :meter [4 4] :dur 1bar :end hold)",
     ) != null);
+}
+
+// ---- tests: placements and events ----
+
+const place_packet: [:0]const u8 =
+    \\(timeline :length 16b :end hold)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0q :sig [4 4])
+    \\(section :name chorus :at 8b :until 16b)
+    \\(lane :name rest :kind curve :target calm
+    \\  (keyframe :at 0b :value 0 :ease hold))
+    \\(phrase :name jump :length 8b
+    \\  (lane :name launch :kind events
+    \\    (event :at 0b)
+    \\    (event :at 4b))
+    \\  (lane :name return-home :kind curve
+    \\    (keyframe :at 0b :value 0 :ease hold)
+    \\    (keyframe :at 7b :value 1 :ease in-out-cubic)))
+    \\(place :phrase jump :at 4b :repeat 1
+    \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+    \\  (bind :lane return-home :target recall))
+    \\(lane :name tail :kind curve :target after
+    \\  (keyframe :at 0b :value 0 :ease hold))
+;
+
+const place_age: [:0]const u8 =
+    \\(timeline :length 16b :end hold)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0q :sig [4 4])
+    \\(phrase :name jump :length 8b
+    \\  (lane :name launch :kind events
+    \\    (event :at 0b)
+    \\    (event :at 4b)))
+    \\(place :phrase jump :at 4b :repeat 1
+    \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+    \\  (bind :lane launch :target jumpAge :output age :idle -1))
+;
+
+// The `(trigger …)`/idle pair an events placement must print, packet
+// spelling: the idle writer first, then the trigger with NO `:output`.
+test "score.exportScore: a packet events bind is an idle track then a plain trigger" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, place_packet);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+
+    try testing.expect(std.mem.indexOf(u8, out.text,
+        \\(track :target jumpPacket
+        \\  (key :at 0bar :value [0 -1 0 -1] :ease hold))
+        \\(trigger :target jumpPacket :at [1bar 2bar])
+        \\
+    ) != null);
+    // The packet spelling is the pre-0.3.0 one: no `:output` anywhere.
+    try testing.expect(std.mem.indexOf(u8, out.text, ":output") == null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "pacer 0.3.0") == null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "(track :target recall\n") != null);
+}
+
+test "score.exportScore: an age bind prints a scalar idle and :output age" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, place_age);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+
+    try testing.expect(std.mem.indexOf(u8, out.text,
+        \\  (key :at 0bar :value -1 :ease hold))
+        \\(trigger :target jumpAge :at [1bar 2bar] :output age)
+        \\
+    ) != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.text,
+        "; needs pacer 0.3.0 or newer: a scalar :output age trigger has no earlier spelling\n",
+    ) != null);
+}
+
+test "score.exportScore: a pickup before a scene is a root writer, never gated by it" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, place_packet);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+
+    // The launch at 4b is before the chorus window at 8b, and it is a
+    // form of its own at column 0 — not a child of the scene that opens
+    // after it.
+    const launcher = fx.derived.laneByName("jump.launch").?;
+    try testing.expect(launcher.onsets[0].tick < fx.derived.sections[0].at);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.text,
+        "\n(trigger :target jumpPacket :at [1bar 2bar])\n",
+    ) != null);
+    // Every scene is one line and carries no children: the only writers
+    // with a window are the scenes themselves.
+    var lines = std.mem.splitScalar(u8, out.text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "(scene ")) continue;
+        try testing.expect(std.mem.endsWith(u8, line, ")"));
+        const next = lines.peek() orelse break;
+        try testing.expect(!std.mem.startsWith(u8, next, "  "));
+    }
+}
+
+// An events lane with nothing on it: the idle track stands, the trigger
+// is not emitted, and the bind says why.
+test "score.exportScore: an empty event schedule emits the idle track and says so" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa,
+        \\(timeline :length 16b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events))
+        \\(place :phrase jump :at 4b :repeat 1
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    );
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+
+    try testing.expectEqual(@as(usize, 1), out.diags.count(.event_schedule_empty));
+    const d = diagOf(&out, .event_schedule_empty).?;
+    try testing.expectEqual(Diag.Severity.warning, d.severity);
+    try testing.expectEqual(fx.doc.places[0].binds[0].span, d.span);
+    try testing.expect(std.mem.indexOf(u8, out.text,
+        \\(track :target jumpPacket
+        \\  (key :at 0bar :value [0 -1 0 -1] :ease hold))
+        \\
+    ) != null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "(trigger :target jumpPacket") == null);
+    try testing.expectEqual(@as(usize, 0), out.landings.len);
+}
+
+test "score.exportScore: two events on one pacer tick are one event_collision" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa,
+        \\(timeline :length 16b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events
+        \\    (event :at 512t)
+        \\    (event :at 570t)))
+        \\(place :phrase jump :at 0b :repeat 1
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    );
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+
+    try testing.expectEqual(@as(usize, 1), out.diags.count(.event_collision));
+    const d = diagOf(&out, .event_collision).?;
+    try testing.expectEqual(Diag.Severity.warning, d.severity);
+    try testing.expectEqual(fx.doc.places[0].binds[0].span, d.span);
+    try testing.expect(std.mem.indexOf(u8, d.message, "merges 1 event(s)") != null);
+    try testing.expect(std.mem.endsWith(u8, d.message, "and each fires as one"));
+    try testing.expectEqual(@as(usize, 1), out.landings[0].ticks.len);
+
+    // The merged tick keeps BOTH sources in the position map, and the
+    // placement's span rides beside them.
+    var merged: ?MapEntry = null;
+    for (out.map) |entry| {
+        if (entry.doc.len == 3) merged = entry;
+    }
+    const m = merged orelse return error.TestUnexpectedResult;
+    try testing.expectEqual(@as(usize, 3), m.doc.len);
+    try testing.expectEqual(fx.doc.places[0].span, m.doc[2]);
+}
+
+test "score.exportScore: an age output on a runtime without it is refused, nothing emitted" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, place_age);
+    defer fx.deinit();
+    var out = try exportScoreWithOutputs(
+        gpa,
+        &fx.doc,
+        &fx.derived,
+        &.{},
+        .{},
+        .{ .packet = true, .age = false },
+    );
+    defer out.deinit();
+
+    try testing.expectEqual(@as(usize, 1), out.diags.count(.event_output_unsupported));
+    const d = diagOf(&out, .event_output_unsupported).?;
+    try testing.expectEqual(Diag.Severity.err, d.severity);
+    try testing.expectEqual(fx.doc.places[0].binds[1].output_span, d.span);
+    // Neither its idle track nor its trigger went out.
+    try testing.expect(std.mem.indexOf(u8, out.text, "jumpAge") == null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "(trigger :target jumpPacket") != null);
+    try testing.expect(std.mem.indexOf(u8, out.text, "pacer 0.3.0") == null);
+}
+
+test "score.exportScore: a placed position names the child and the placement" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, place_packet);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+
+    const place = fx.doc.places[0];
+    const event_span = fx.doc.phrases[0].lanes[0].events[0].span;
+    var saw_idle = false;
+    var saw_trigger = false;
+    for (out.map) |entry| {
+        // The idle key names the `:idle` value alone.
+        if (entry.doc.len == 1 and std.meta.eql(entry.doc[0], place.binds[0].idle_span)) {
+            saw_idle = true;
+        }
+        // The trigger position at 4b names the phrase event AND the
+        // placement that put it there.
+        if (entry.doc.len == 2 and std.meta.eql(entry.doc[0], event_span) and
+            std.meta.eql(entry.doc[1], place.span))
+        {
+            saw_trigger = true;
+        }
+    }
+    try testing.expect(saw_idle and saw_trigger);
+}
+
+// ---- tests: the origins companion ----
+
+/// The first contribution of `role` in a write, or null.
+fn contribution(w: Write, role: Role) ?Contribution {
+    for (w.contributions) |c| {
+        if (c.role == role) return c;
+    }
+    return null;
+}
+
+/// The write whose first contribution of `role` has exactly `span`.
+fn writeWithSpan(out: *const Result, span: Diag.Span, role: Role) ?Write {
+    for (out.origins.writes) |w| {
+        const c = contribution(w, role) orelse continue;
+        if (std.meta.eql(c.span, span)) return w;
+    }
+    return null;
+}
+
+test "score.origins: a placed write names its child, placement, binding and repeat" {
+    const gpa = testing.allocator;
+    const source = try readRepo(gpa, "docs/plans/tide/proposed.sjon");
+    defer gpa.free(source);
+    var fx = try support.fromText(gpa, source);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+
+    const place = fx.doc.places[0];
+    const event = fx.doc.phrases[0].lanes[0].events[0];
+    // The launch events at 23b, 31b and 39b: one event each, one per
+    // repetition, so the write names the same child three times and the
+    // repeat counts 0, 1, 2.
+    var event_repeats: [3]bool = @splat(false);
+    for (out.origins.writes) |w| {
+        const child = contribution(w, .event) orelse continue;
+        try testing.expectEqual(event.span, child.span);
+        try testing.expectEqual(@as(?u32, 0), child.place);
+        try testing.expectEqual(@as(?u32, 0), child.bind);
+        try testing.expectEqual(@as(?u32, 0), child.child);
+        event_repeats[child.repeat.?] = true;
+
+        // The `(place …)` and the bind that decided the target ride with
+        // the phrase's own contribution.
+        const at = contribution(w, .placement).?;
+        try testing.expectEqual(place.span, at.span);
+        try testing.expectEqual(@as(?u32, 0), at.place);
+        const b = contribution(w, .binding).?;
+        try testing.expectEqual(place.binds[0].span, b.span);
+        try testing.expectEqual(@as(?u32, 0), b.place);
+        try testing.expectEqual(@as(?u32, 0), b.bind);
+
+        // …and the placement's own `:at` relation continues the write.
+        const rel = contribution(w, .relation).?;
+        try testing.expectEqual(time.Relations.Edge.start, rel.edge.?);
+        try testing.expectEqualStrings("(start chorus -1b)", source[rel.span.start..rel.span.end]);
+    }
+    try testing.expectEqualSlices(bool, &.{ true, true, true }, &event_repeats);
+
+    // The nine recall keys: three phrase keyframes, each on every
+    // repetition — child 0, 1, 2 and repeat 0, 1, 2 — on binding 1.
+    var keys: [3][3]bool = @splat(@splat(false));
+    for (out.origins.writes) |w| {
+        const key = contribution(w, .keyframe) orelse continue;
+        // A placed phrase's key, not a declared lane's: only the placed
+        // ones carry the four.
+        if (key.place == null) continue;
+        try testing.expectEqual(@as(?u32, 0), key.place);
+        try testing.expectEqual(@as(?u32, 1), key.bind);
+        keys[key.child.?][key.repeat.?] = true;
+        const b = contribution(w, .binding).?;
+        try testing.expectEqual(place.binds[1].span, b.span);
+        try testing.expectEqual(@as(?u32, 1), b.bind);
+    }
+    for (keys) |row| try testing.expectEqualSlices(bool, &.{ true, true, true }, &row);
+}
+
+test "score.origins: a relation-positioned write names the relation, its landmark and offset" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, tide_relations);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+
+    // `shot`'s second key sits on `(start chorus)`: no offset token.
+    {
+        const w = writeWithSpan(&out, fx.doc.lanes[0].keyframes[1].span, .keyframe).?;
+        const key = contribution(w, .keyframe).?;
+        try testing.expectEqual(fx.doc.lanes[0].keyframes[1].span, key.span);
+        const rel = contribution(w, .relation).?;
+        try testing.expectEqual(time.Relations.Edge.start, rel.edge.?);
+        try testing.expectEqualStrings("(start chorus)", source_slice(tide_relations, rel.span));
+        const token = contribution(w, .landmark_token).?;
+        try testing.expectEqualStrings("chorus", source_slice(tide_relations, token.span));
+        try testing.expect(contribution(w, .offset) == null);
+        const decl = contribution(w, .landmark).?;
+        try testing.expectEqual(fx.doc.sections[2].span, decl.span);
+        try testing.expectEqual(time.Relations.Edge.start, decl.edge.?);
+    }
+
+    // `zoom`'s second key sits on `(end close -1b)`: the offset token
+    // rides, and the declaration is the close section's form.
+    {
+        const w = writeWithSpan(&out, fx.doc.lanes[4].keyframes[1].span, .keyframe).?;
+        const rel = contribution(w, .relation).?;
+        try testing.expectEqual(time.Relations.Edge.end, rel.edge.?);
+        try testing.expectEqualStrings("(end close -1b)", source_slice(tide_relations, rel.span));
+        const off = contribution(w, .offset).?;
+        try testing.expectEqualStrings("-1b", source_slice(tide_relations, off.span));
+        try testing.expectEqual(time.Relations.Edge.end, off.edge.?);
+        const decl = contribution(w, .landmark).?;
+        try testing.expectEqual(fx.doc.sections[1].span, decl.span);
+    }
+
+    // A scene closed by `:dur` names its section; one closed by a
+    // relational `:until` names the end relation on its `:dur` position.
+    {
+        const gpa2 = testing.allocator;
+        var small = try support.fromText(gpa2,
+            \\(timeline :length 8bar)
+            \\(tempo-point :at 0q :qpm 120)
+            \\(meter-point :at 0bar :sig [4 4])
+            \\(section :name intro :at 0b :dur 4b)
+            \\(section :name tail :at 4b :until (end intro))
+        );
+        defer small.deinit();
+        var small_out = try exportScore(gpa2, &small.doc, &small.derived, &.{}, .{});
+        defer small_out.deinit();
+
+        var intro_dur = false;
+        var tail_dur = false;
+        for (small_out.origins.writes) |w| {
+            const first = w.contributions[0];
+            if (first.role != .section) continue;
+            if (first.span.start == small.doc.sections[0].span.start) {
+                // A `:dur` scene names only the section.
+                try testing.expectEqual(@as(usize, 1), w.contributions.len);
+                intro_dur = true;
+            } else if (first.span.start == small.doc.sections[1].span.start and
+                w.contributions.len > 1)
+            {
+                // The `:dur` of a relationally closed scene names the end
+                // relation too.
+                tail_dur = true;
+                const rel = contribution(w, .relation).?;
+                try testing.expectEqual(time.Relations.Edge.end, rel.edge.?);
+                try testing.expectEqualStrings("(end intro)", small_source(rel.span));
+            }
+        }
+        try testing.expect(intro_dur and tail_dur);
+    }
+}
+
+/// One span of the fixture text these relation tests were read from.
+fn source_slice(source: []const u8, span: Diag.Span) []const u8 {
+    return source[span.start..span.end];
+}
+
+fn small_source(span: Diag.Span) []const u8 {
+    const text =
+        \\(timeline :length 8bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(section :name intro :at 0b :dur 4b)
+        \\(section :name tail :at 4b :until (end intro))
+    ;
+    return text[span.start..span.end];
+}
+
+test "score.origins: a legacy clip's onset carries its clip index and repeat" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, tide_relations);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+
+    // The `launch` clip's one note, played three times: child 0, repeat
+    // 0..2, and the clip's index on its lane as the place.
+    var repeats: [3]bool = @splat(false);
+    var saw_clip = false;
+    for (out.origins.writes) |w| {
+        const note = contribution(w, .note) orelse continue;
+        if (note.child == null) continue;
+        try testing.expectEqual(@as(?u32, 0), note.place);
+        try testing.expect(note.bind == null);
+        try testing.expectEqual(@as(?u32, 0), note.child);
+        repeats[note.repeat.?] = true;
+        // The clip's own form is the contribution that placed it.
+        const clip = contribution(w, .clip).?;
+        try testing.expectEqual(fx.doc.lanes[8].clips[0].span, clip.span);
+        try testing.expectEqual(@as(?u32, 0), clip.place);
+        saw_clip = true;
+    }
+    try testing.expect(saw_clip);
+    try testing.expectEqualSlices(bool, &.{ true, true, true }, &repeats);
+}
+
+test "score.origins: three origin records land on their landmarks' ticks and declarations" {
+    const gpa = testing.allocator;
+    const source = try readRepo(gpa, "docs/plans/tide/proposed.sjon");
+    defer gpa.free(source);
+    var fx = try support.fromText(gpa, source);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+
+    try testing.expectEqual(@as(usize, 3), out.origins.origins.len);
+    const records = out.origins.origins;
+    const want = [_]struct {
+        lane: u32,
+        tick: i64,
+        form: []const u8,
+        target: []const u8,
+        declaration: Diag.Span,
+    }{
+        .{
+            .lane = 1,
+            .tick = 8 * Grid.TPQ,
+            .form = "(at-cue call)",
+            .target = "call",
+            .declaration = fx.doc.cues[0].span,
+        },
+        .{
+            .lane = 2,
+            .tick = 24 * Grid.TPQ,
+            .form = "(at-cue accent)",
+            .target = "accent",
+            .declaration = fx.doc.cues[1].span,
+        },
+        .{
+            .lane = 3,
+            .tick = 16 * Grid.TPQ,
+            .form = "(start close)",
+            .target = "close",
+            .declaration = fx.doc.sections[1].span,
+        },
+    };
+    for (records, want) |got, w| {
+        try testing.expectEqual(w.lane, got.lane);
+        try testing.expectEqual(doc.Origin.Kind.since, got.kind);
+        try testing.expectEqual(w.tick, got.from.tick);
+        try testing.expectEqualStrings(w.form, source[got.from.form.start..got.from.form.end]);
+        try testing.expectEqualStrings(
+            w.target,
+            source[got.from.target.start..got.from.target.end],
+        );
+        try testing.expectEqual(w.declaration, got.from.declaration);
+        try testing.expect(got.until == null);
+    }
+}
+
+test "score.origins: a progress origin reports both ends and its outside rule" {
+    const gpa = testing.allocator;
+    var fx = try support.fromText(gpa, origins_doc);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+
+    // `push` (clamp) and `water` (extend): two records, each with both
+    // ends resolved to the close section's edges.
+    var found = [_]bool{ false, false };
+    for (out.origins.origins) |rec| {
+        const lane = fx.doc.lanes[rec.lane];
+        if (std.mem.eql(u8, lane.name, "push")) {
+            try testing.expectEqual(doc.Origin.Outside.clamp, rec.outside);
+            found[0] = true;
+        } else if (std.mem.eql(u8, lane.name, "water")) {
+            try testing.expectEqual(doc.Origin.Outside.extend, rec.outside);
+            found[1] = true;
+        } else continue;
+        try testing.expectEqual(doc.Origin.Kind.progress, rec.kind);
+        const until = rec.until.?;
+        try testing.expectEqual(16 * Grid.TPQ, rec.from.tick);
+        try testing.expectEqual(24 * Grid.TPQ, until.tick);
+        try testing.expectEqual(time.Relations.Edge.end, until.edge);
+    }
+    try testing.expect(found[0] and found[1]);
+}
+
+test "score.origins: the map is untouched — origins never change its bytes" {
+    const gpa = testing.allocator;
+    const source = try readRepo(gpa, "docs/plans/tide/proposed.sjon");
+    defer gpa.free(source);
+    var fx = try support.fromText(gpa, source);
+    defer fx.deinit();
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+
+    // The map's own encoded bytes are identical whether or not a
+    // companion is read after them: the encoder reads only `map`.
+    const map_len = @import("../TprAbi.zig").mapEncodedLen(out.map);
+    const a = try gpa.alloc(u8, map_len);
+    defer gpa.free(a);
+    const b = try gpa.alloc(u8, map_len);
+    defer gpa.free(b);
+    const TprAbi = @import("../TprAbi.zig");
+    _ = try TprAbi.encodeMap(out.map, a);
+    const writes = out.origins.writes.len;
+    try testing.expect(writes > 0);
+    _ = try TprAbi.encodeMap(out.map, b);
+    try testing.expectEqualSlices(u8, a, b);
+}
+
+test "score.exportScore: the Tide proposal exports its baseline's score" {
+    // The headline: `corpus/place-tide/doc.sjon` — the design input written
+    // with `(place …)` — exports what the absolute baseline does, from the
+    // transport on, cue comments aside.
+    const gpa = testing.allocator;
+    const source = try readRepo(gpa, "corpus/place-tide/doc.sjon");
+    defer gpa.free(source);
+    var fx = try support.fromText(gpa, source);
+    defer fx.deinit();
+    try testing.expectEqual(@as(usize, 0), fx.derived.diags.items().len);
+
+    var out = try exportScore(gpa, &fx.doc, &fx.derived, &.{}, .{});
+    defer out.deinit();
+    try testing.expectEqual(@as(usize, 0), out.diags.items().len);
+
+    const want = try readRepo(gpa, "docs/plans/tide/expected/baseline.score.sjon");
+    defer gpa.free(want);
+    const got = try fromTransport(gpa, out.text);
+    defer gpa.free(got);
+    const twin = try fromTransport(gpa, want);
+    defer gpa.free(twin);
+    try testing.expectEqualStrings(twin, got);
 }

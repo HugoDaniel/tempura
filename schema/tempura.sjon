@@ -1,14 +1,22 @@
 ; tempura timeline schema — the `(timeline …)` vocabulary (P99, plan 02).
 ;
-; The eight global heads (`timeline`, `anchor`, `tempo-point`,
-; `meter-point`, `section`, `cue`, `lane`, `phrase`) and the three
-; slot-locals under `(lane …)` (`note`, `keyframe`, `clip`). This is the
-; only ORIGINAL vocabulary in tempura's schema directory: `midi.sjon` and
+; The twelve global heads (`timeline`, `anchor`, `tempo-point`,
+; `meter-point`, `section`, `cue`, `lane`, `phrase`, `place`, and the
+; three relation forms `start`, `end` and `at-cue`) and the slot-locals —
+; under `(lane …)` `note`, `keyframe`, `clip` and `event`, under
+; `(place …)` `bind`. This is the only
+; ORIGINAL vocabulary in tempura's schema directory: `midi.sjon` and
 ; `it.sjon` host the sibling sets' file vocabularies under their own
 ; namespaces, and `pacer.sjon` is a verbatim copy of pacer's score
 ; manifest — which is what lets a keyframe's `:ease` be typed by pacer's
 ; own `pacer/ease-spec` and never drift from it (a cross-plugin kind
 ; reference, `SJON/docs/LANGUAGE.md` §6.7).
+;
+; The three relation forms are heads for one reason: a keyed form value
+; resolves its body against GLOBAL forms only, so `(start close)` can be
+; a `:at` only if `start` is one. They are VALUES — never a document
+; root — and tempura refuses one at the top level (`relation_invalid`)
+; rather than passing it through as a pacer root.
 ;
 ; The four share no head (plan 02, "Collisions, checked"), so one
 ; `sjon-project.sjon` composes them and every bare head resolves.
@@ -29,15 +37,31 @@
 ; `anchor_mismatch`, `address_invalid`, `bound_kind_invalid`,
 ; `bound_lane_has_content`, `note_overlap`, `clip_lane_missing`,
 ; `phrase_lane_bound`, `clip_nested`, `scene_duplicate`,
-; `position_negative`. A schema counts and types; it does not know about
-; document order, about which root follows which, or about the file an
-; anchor names. Each of those codes is named in the description of the
-; form whose rule it is, so the generated page says where a rule lives.
+; `lane_children_mixed`, `events_lane_unplaced`, `bind_lane_missing`,
+; `bind_lane_count`, `bind_lane_kind`, `bind_output_invalid`,
+; `bind_arity_mismatch`, `event_output_unsupported`,
+; `place_writer_conflict`, `position_negative`, and — for a relation the
+; manifest can type but
+; cannot place — `relation_invalid`, `reference_cycle`,
+; `reference_unresolved`, `bounds_reversed`, `offset_unsupported`. A
+; schema counts and types; it does not know about document order, about
+; which root follows which, about the file an anchor names, or whether
+; the landmarks a relation names can be resolved at all. Each of those
+; codes is named in the description of the form whose rule it is, so the
+; generated page says where a rule lives.
 ;
 ; Positions are plan 03's: a number with a REQUIRED unit, so a position
 ; reads as music (`16bar`, `2.5q`, `40960t`) and a bare number is a
 ; validation error with a span rather than a silently guessed unit
-; (pacer's `time-pos` spelling, `schema/pacer.sjon`).
+; (pacer's `time-pos` spelling, `schema/pacer.sjon`). A position SLOT is
+; that literal OR a relation to a landmark — `(start close)`, `(end
+; close -1b)`, `(at-cue accent 0.25b)` — which tempura resolves once per
+; document, in dependency order (`src/time/Relations.zig`). What the
+; manifest cannot see about a relation is a host check with its own
+; span: its ARITY (one landmark, then at most one offset — `:positional`
+; is one policy for every child of a form), where it may appear (never
+; as a document root, never inside a phrase's lane), the offset units
+; this build resolves, and whether what it names resolves at all.
 ;
 ; No `:version` key, for pacer's reason: it exists to be pinned by a
 ; `(use-plugin …)` a timeline document never writes — the schema is
@@ -45,16 +69,64 @@
 ; `build.zig.zon` and `src/root.zig`, kept in lockstep by test.
 
 (plugin :name tempura
-  :description "The timeline tier: one SJON document holding a piece's arrangement in musical time — its tempo and meter, its sections and cues, and the lanes that carry notes, curves, patterns and formulas, either natively or bound to a `.mid` / `.it` anchor."
+  :description "The timeline tier: one SJON document holding a piece's arrangement in musical time — its tempo and meter, its sections and cues, the lanes that carry notes, curves, patterns, formulas and point events, and the placements that reconvene a phrase's lanes on the targets they write."
 
   ; =====================================================================
-  ; Positions and durations (plan 03, "Positions")
+  ; Positions, durations and relations (plan 03, "Positions")
   ; =====================================================================
 
-  (value-kind :name position
-    :description "A position or duration on the tick grid: a number carrying a REQUIRED unit — q (quarter notes), t (tempura ticks, TPQ = 46126080 per quarter), bar and b (bars and beats, counted from 0 through the meter map), s (seconds, through the tempo map), or f (frames, through the document's declared :fps rate and the tempo map). A bare number is unit_required, never a guess. A duration (:dur, :length, :offset) is measured from its own form's :at, so an s or f duration resolves at that anchor. Negative positions are a tempura position_negative diagnostic, not a bound here."
+  (value-kind :name position-literal
+    :description "A position or duration on the tick grid: a number carrying a REQUIRED unit — q (quarter notes), t (tempura ticks, TPQ = 46126080 per quarter), bar and b (bars and beats, counted from 0 through the meter map), s (seconds, through the tempo map), or f (frames, through the document's declared :fps rate and the tempo map). A bare number is unit_required, never a guess. A duration (:dur, :length, :offset) is measured from its own form's :at, so an s or f duration resolves at that anchor. Negative positions are a tempura position_negative diagnostic, not a bound here. This is the LITERAL half of a position, and the whole of it wherever a length is written: the keys typed position-literal never take a relation."
     :underlying number
     :unit (unit-shape :required true :allowed [q t bar b s f]))
+
+  ; ---- landmarks and relations ----------------------------------------
+  ;
+  ; A relation is a position written against a LANDMARK — a section's
+  ; start or end edge, or a cue — so that moving the landmark moves
+  ; everything written against it. The landmark is a cross-ref target:
+  ; a name no form declares is SJON's `not_cross_ref` and a name two forms
+  ; declare is `duplicate_cross_ref_target`, exactly as for `anchor-ref`
+  ; and `phrase-ref`. That is also what makes a section's :name unique.
+
+  (value-kind :name section-ref
+    :description "The landmark of a (start …) or (end …) relation: the :name of a (section …) declared in this document. Which of its two edges is named is the relation's head, not this symbol. A name no section declares is not_cross_ref."
+    :underlying symbol
+    :cross-ref (cross-ref :target section :name-key name))
+
+  (value-kind :name cue-id
+    :description "A cue's identifier: what an (at-cue …) relation lands on. Optional — a cue with no :id is a point nothing can name — and unique per document when written, because it is a cross-ref target. The :name beside it is prose a host displays, and may repeat."
+    :underlying symbol)
+
+  (value-kind :name cue-ref
+    :description "The landmark of an (at-cue …) relation: the :id of a (cue …) declared in this document. An id no cue declares is not_cross_ref, naming the form it had to be declared by."
+    :underlying symbol
+    :cross-ref (cross-ref :target cue :name-key id))
+
+  (value-kind :name offset
+    :description "How far a relation lands past its landmark. SIGNED, so -1b is one beat before it and 0.25b a sixteenth after, and it carries a REQUIRED unit like every position. This build resolves q, t and b offsets — a beat is always 4/d quarters, whatever the tempo does — and the relation rounds once, to the nearest tick. A bar, s or f offset is a tempura offset_unsupported diagnostic at this token, and so is a b offset whose landing crosses a meter change."
+    :underlying number
+    :unit (unit-shape :required true :allowed [q t bar b s f]))
+
+  (value-kind :name section-arg
+    :description "One argument of (start …) or (end …): the landmark's :name, or the offset that follows it. The two are told apart by their shape — a symbol names, a number with a unit measures — so each reports its own diagnostic."
+    :underlying union
+    :union (union-shape :alternatives [section-ref offset]))
+
+  (value-kind :name cue-arg
+    :description "One argument of (at-cue …): the cue's :id, or the offset that follows it. The two are told apart by their shape, as a section relation's are."
+    :underlying union
+    :union (union-shape :alternatives [cue-ref offset]))
+
+  (value-kind :name relation
+    :description "A position RELATIVE to a landmark: one of the three forms start, end and at-cue. The head is the edge and the arguments are one landmark name, then at most one offset."
+    :underlying form
+    :heads (head-set :names [start end at-cue]))
+
+  (value-kind :name position
+    :description "A position slot's value: a literal with a unit, or a relation to a landmark. The two are disjoint by shape — a number with a unit, or a form whose head is start, end or at-cue. tempura resolves a relation once per document, in dependency order, and what it cannot resolve is its own diagnostic with its own span: relation_invalid (a malformed relation, or one where no relation may be written), reference_cycle and reference_unresolved (landmarks that never settle), position_negative, tick_overflow and bounds_reversed (a landing off the grid, or a section that closes before it opens)."
+    :underlying union
+    :union (union-shape :alternatives [position-literal relation]))
 
   (value-kind :name grid-position
     :description "A position on the tempo and meter maps themselves: q, t, bar or b, never s. Seconds are derived FROM these maps, so a seconds position on the form that defines them is circular — pacer refuses it on (tempo :at …) for the same reason. Never f either — frames are counted through the tempo map, which these forms define."
@@ -146,7 +218,7 @@
   ; =====================================================================
 
   (value-kind :name section-name
-    :description "A section's identifier: the window's name, unique per document, and the name of the pacer (scene …) it exports to."
+    :description "A section's identifier: the window's name, unique per document — a (start …) or (end …) relation holds it, and the cross-ref makes a second section of one name duplicate_cross_ref_target — and the name of the pacer (scene …) it exports to."
     :underlying symbol)
 
   (value-kind :name lane-name
@@ -155,6 +227,10 @@
 
   (value-kind :name lane-target
     :description "The pacer name this lane drives at export, resolved there against the host registries exactly as a pacer track's :target is. Defaults to the lane's own :name — a default this manifest cannot declare, since it copies another key."
+    :underlying symbol)
+
+  (value-kind :name bind-lane
+    :description "The :name of a lane of the phrase this placement places. Phrase lane names are a namespace per phrase, not document-wide cross-ref targets, so a name the phrase does not declare is tempura's bind_lane_missing rather than SJON's not_cross_ref."
     :underlying symbol)
 
   (value-kind :name phrase-name
@@ -177,7 +253,15 @@
       (member :name notes :description "Note events: (note …) and (clip …) children, or a binding to an anchor's notes.")
       (member :name curve :description "A value over time: (keyframe …) children, or a binding to a controller lane or a tracker column.")
       (member :name query :description "A SJON PatternQuery, one cycle per bar.")
-      (member :name formula :description "A pacer expression, evaluated at export in pacer's own environment.")))
+      (member :name formula :description "A pacer expression, evaluated at export in pacer's own environment.")
+      (member :name events :description "Point events with no pitch, velocity or duration: `(event …)` children only. They live inside a phrase and are placed by a `(place …)`, whose bind names the target they write.")))
+
+  (value-kind :name event-output
+    :description "What a bound events lane writes: packet (the four event lanes, truncated to the target's arity) or age (elapsed musical beats since the latest onset — scalar targets only). Spelled and meant exactly as pacer's trigger-output; which of the two a runtime accepts is read from the mirrored pacer manifest, never guessed here."
+    :underlying symbol
+    :members (member-set
+      (member :name packet :description "The event packet — phase, count, gate, beats-since — truncated to the target's component count. The default, and the only behavior before `:output` existed.")
+      (member :name age :description "Elapsed musical beats since the latest onset: the packet's fourth component alone. Requires a scalar target.")))
 
   (value-kind :name track-index
     :description "Which track of a bound SMF anchor this lane reads, 1-based in file order."
@@ -296,7 +380,7 @@
     :unit (unit-shape :reject true))
 
   (value-kind :name repeat-count
-    :description "How many times a clip plays its phrase, at least once."
+    :description "How many times a clip or a placement plays its phrase, at least once. It has no maximum, so the lane is counted before anything is placed for it: past 1 048 576 items on one lane nothing is placed there, and the answer is expansion_limit."
     :underlying number
     :numeric (numeric-bounds :min 1 :integer true)
     :unit (unit-shape :reject true))
@@ -312,15 +396,21 @@
   ; =====================================================================
 
   (value-kind :name lane-content
-    :description "A lane's children: note events, keyframes, and clips of a phrase. Each body is declared LOCAL to (lane …), so none of these three heads exists anywhere else — which is what lets `note` be tempura's timeline event while midivia's `note` verb keeps its own meaning in its own set."
+    :description "A lane's children: note events, keyframes, clips of a phrase and point events. Each body is declared LOCAL to (lane …), so none of these four heads exists anywhere else — which is what lets `note` be tempura's timeline event while midivia's `note` verb keeps its own meaning in its own set. Which children a given :kind admits is a host check (lane_children_mixed): a schema types children one at a time and cannot say a lane of `events` holds no note."
     :underlying form
-    :heads (head-set :names [note keyframe clip]))
+    :heads (head-set :names [note keyframe clip event]))
 
   (value-kind :name phrase-section
-    :description "A phrase's children: one or more (lane …) forms with content only. A phrase with no lane places nothing."
+    :description "A phrase's children: one or more (lane …) forms with content only. A phrase is placed by a (clip …) on one lane, or as a unit by a (place …); a phrase with no lane places nothing."
     :underlying form
     :heads (head-set
-      (head :name lane :min 1 :description "A lane of the phrase, matched to the placing lane by :name.")))
+      (head :name lane :min 1 :description "A lane of the phrase, matched to the placing lane by :name, or bound by a place's bind.")))
+
+  (value-kind :name place-section
+    :description "A placement's children: one or more (bind …) forms, each naming one lane of the phrase and the target that lane writes. The heads are declared LOCAL to (place …), as (lane …)'s children are to it."
+    :underlying form
+    :heads (head-set
+      (head :name bind :min 1 :description "One phrase lane's writer: the lane, its target, and for an events lane the output and idle value.")))
 
   ; =====================================================================
   ; Forms
@@ -330,8 +420,8 @@
     :description "The document's header: what the piece is called, how long it is, what happens at the end, and which anchor conducts it. One per document, first — a second is a tempura timeline_duplicate with its own span, since a head-set counts a form's children and not a document's roots."
     (key :name title :type string :optional true
       :description "The piece's title. Prose, not an identifier.")
-    (key :name length :type position :optional true
-      :description "The piece's length. Omitted, it is the end of the last event or clip rounded up to a bar.")
+    (key :name length :type position-literal :optional true
+      :description "The piece's length, always a literal: it is the length the map is built at, and every relation resolves against that map. Omitted, it is the end of the last event or clip rounded up to a bar.")
     (key :name fps :type timeline-frame-rate :optional true
       :description "The document's frame rate, for the `f` position unit (plan 03): frames per second as an integer (`:fps 25`) or an exact rational (`:fps [30000 1001]`). Never a bare decimal — 29.97 would mean 2997/100, and NTSC is 30000/1001. A rate alone changes no position's spelling; the header keeps `:fps`. An `f` position without this key is a tempura frame_rate_missing.")
     (key :name end :type timeline-end :optional true :default hold
@@ -374,39 +464,61 @@
     (key :name sig :type meter-sig
       :description "The time signature from :at onward, as [n d]."))
 
+  (form :name start
+    :description "A relation to a section's START edge: `(start close)` is the tick the window `close` opens at, and `(start close -1b)` one beat before it. A VALUE for a position slot — section :at and :until, a cue's or a keyframe's :at — and never a document root: at the top level it is a tempura relation_invalid diagnostic, never a pacer root passed through."
+    :positional section-arg)
+
+  (form :name end
+    :description "A relation to a section's END edge, however the section is closed: `(end close -1b)` is one beat before the window shuts, whether it was shut with :dur or with :until. A VALUE for a position slot, and never a document root (relation_invalid)."
+    :positional section-arg)
+
+  (form :name at-cue
+    :description "A relation to a cue by its :id: `(at-cue accent)` is the tick the cue sits on, and `(at-cue accent 0.25b)` a sixteenth after it. A cue is a point, so the head carries no edge. A VALUE for a position slot, and never a document root (relation_invalid)."
+    :positional cue-arg)
+
   (form :name section
-    :description "A named window on the timeline, exported as a pacer (scene …) of the same name. Sections may overlap; a (scene …) passing through under a name a section also uses is scene_duplicate."
+    :description "A named window on the timeline, exported as a pacer (scene …) of the same name. Exactly one of :dur and :until closes it — its length, or where it ends — and each edge may be written as a literal or as a relation to another landmark, forward references included. Sections may overlap, leave gaps, or be empty (an end equal to the start is a legal zero-length window); an end that lands before the start is bounds_reversed. A (scene …) passing through under a name a section also uses is scene_duplicate."
     (key :name name :type section-name
-      :description "The window's name, unique per document.")
+      :description "The window's name, unique per document — it is a cross-ref target, so a second section of one name is duplicate_cross_ref_target — and the landmark a (start …) or (end …) relation names.")
     (key :name at :type position
-      :description "Where the window opens.")
-    (key :name dur :type position
-      :description "How long the window lasts."))
+      :description "Where the window opens: a literal, or a relation — `(start close)`.")
+    (key :name dur :type position-literal :optional true
+      :description "How long the window lasts, measured from :at. Exactly one of :dur and :until. A length is always a literal.")
+    (key :name until :type position :optional true
+      :description "Where the window CLOSES: a literal end (`:until 52b`), or a relation to another landmark (`:until (start chorus)`). Exactly one of :dur and :until. An end before :at is bounds_reversed.")
+    ; One way to close a window. `:until` is the end-anchored spelling a
+    ; DAW's region has, and the two are exclusive like a tempo point's
+    ; `:us` / `:qpm` — the form is closed by its length OR by its end.
+    (exclusive-group :cardinality exactly-one
+      (alt :keys [dur])
+      (alt :keys [until])))
 
   (form :name cue
-    :description "A named point in time — never a window. SMF markers and cue points dump to cues; pacer gets a comment, since a point has no scene."
+    :description "A named point in time — never a window. SMF markers and cue points dump to cues; pacer gets a comment, since a point has no scene. An optional :id is what an (at-cue …) relation lands on; the :name is what a host displays, and may repeat."
+    (key :name id :type cue-id :optional true
+      :description "This cue's identifier, for an (at-cue …) relation. Unique per document when written. Omitted, the cue is still a point — one nothing can name.")
     (key :name name :type string
-      :description "What the point is called. Prose: SMF marker text is arbitrary bytes.")
+      :description "What the point is called. Prose: SMF marker text is arbitrary bytes, and two cues may share a name.")
     (key :name at :type position
-      :description "Where the point sits."))
+      :description "Where the point sits: a literal, or a relation to another landmark."))
 
   (form :name lane
-    :description "One stream of content driving one pacer target. :kind is the discriminant and decides which keys exist and what the children mean. A lane is NATIVE when it carries content and BOUND when it names an anchor with :from — never both (bound_lane_has_content), and content has one home."
+    :description "One stream of content driving one pacer target. :kind is the discriminant and decides which keys exist and what the children mean; an `events` lane lives inside a phrase and writes its points where a (place …) binds it, and a lane at the timeline's ROOT with :kind events is events_lane_unplaced. A lane is NATIVE when it carries content and BOUND when it names an anchor with :from — never both (bound_lane_has_content), and content has one home."
     :discriminant kind
     :positional lane-content
 
-    ; ---- the three slot-locals ----
+    ; ---- the four slot-locals ----
     ; Declared here rather than promoted to plugin-global heads: a note, a
-    ; keyframe and a clip exist only inside a lane, and `note` in
-    ; particular is a head midivia's live tier also claims. The head-set
-    ; above narrows the slot to exactly these three (the closed
+    ; keyframe, a clip and an event exist only inside a lane, and `note`
+    ; in particular is a head midivia's live tier also claims. The
+    ; head-set above narrows the slot to exactly these four (the closed
     ; positional-set recipe, `portable-manifest-v1.md` §5.2).
     (form :name note
       :description "A note event. Two notes on one key overlapping in one lane are note_overlap."
       (key :name at :type position
-        :description "The onset.")
-      (key :name dur :type position
-        :description "How long the note sounds, measured from :at.")
+        :description "The onset: a literal, or a relation to a landmark. Inside a phrase it is always a literal — phrase positions are local to phrase zero — and a relation there is relation_invalid.")
+      (key :name dur :type position-literal
+        :description "How long the note sounds, measured from :at. A length is always a literal.")
       (key :name key :type note-key
         :description "Which key: the MIDI number, or the note name.")
       (key :name vel :type velocity :optional true :default 100
@@ -419,26 +531,31 @@
     (form :name keyframe
       :description "A value reached exactly at :at, with the easing that shaped the segment ENDING here. Before the first keyframe the lane holds its first value; after the last, its last. A curve is NAMED, never drawn — pacer's rule, so there are no Theatre-style handles."
       (key :name at :type position
-        :description "Where the value lands.")
+        :description "Where the value lands: a literal, or a relation to a landmark — `(start chorus)`, `(end close -1b)`, `(at-cue accent 0.25b)`. Inside a phrase it is always a literal, and a relation there is relation_invalid.")
       (key :name value :type keyframe-value
         :description "The value reached at :at: a scalar or a 1-4 component vector.")
       (key :name ease :type pacer/ease-spec :optional true :default linear
         :description "The easing over the segment ending at this keyframe: a pacer easing name (in-cubic, hold, …) or a pacer easing form ((spring …), (steps …), (cubic-bezier …), (seq …), (chain …)). Typed by pacer's OWN kind, so the two vocabularies cannot drift."))
 
     (form :name clip
-      :description "A phrase placed on this lane. It places the phrase's lane of the same :name as this lane; a phrase with no such lane is clip_lane_missing."
+      :description "A phrase placed on this lane by its lane of the same :name — one lane of the phrase, where a (place …) convenes several at once. A phrase with no lane of this lane's name is clip_lane_missing."
       (key :name at :type position
-        :description "Where the phrase starts.")
+        :description "Where the phrase starts: a literal, or a relation to a landmark. Inside a phrase it is always a literal, and a relation there is relation_invalid.")
       (key :name phrase :type phrase-ref
         :description "Which phrase to place.")
       (key :name repeat :type repeat-count :optional true :default 1
         :description "How many times the phrase plays.")
-      (key :name offset :type position :optional true
-        :description "Where in the phrase playback begins. Defaults to 0 — a default this manifest cannot declare, because a :default literal is unit-free and dropping the unit off a position would be exactly the silent guess the position kind exists to refuse (pacer says the same of a trigger's :offset).")
-      (key :name length :type position :optional true
-        :description "The playback window measured from :offset. Defaults to the phrase's length times :repeat minus :offset; content past the window is not placed, which is what a split clip's left half needs.")
+      (key :name offset :type position-literal :optional true
+        :description "Where in the phrase playback begins, always a literal. Defaults to 0 — a default this manifest cannot declare, because a :default literal is unit-free and dropping the unit off a position would be exactly the silent guess the position kind exists to refuse (pacer says the same of a trigger's :offset).")
+      (key :name length :type position-literal :optional true
+        :description "The playback window measured from :offset, always a literal. Defaults to the phrase's length times :repeat minus :offset; content past the window is not placed, which is what a split clip's left half needs.")
       (key :name transpose :type transpose-semitones :optional true :default 0
         :description "Semitones to shift the placed notes by. Notes only."))
+
+    (form :name event
+      :description "A point event: a position and nothing else — no pitch, velocity or duration. Only an `events` lane holds one (lane_children_mixed), and it is always inside a phrase, where the placing (place …) decides the target it writes."
+      (key :name at :type position
+        :description "Where the event sits. Inside a phrase it is always a literal — phrase positions are local to phrase zero — and a relation there is relation_invalid."))
 
     ; ---- keys every lane has ----
     (key :name name :type lane-name
@@ -507,13 +624,37 @@
     ; vocabulary, checked against pacer's environment names at build.
     (variant :when formula
       (key :name expr :type any :walk-opaque true
-        :description "A pacer expression, evaluated at export with the time environment bound (t, tick, beat, bar, cycle, phase, bpm, dur) plus every (control …) id.")))
+        :description "A pacer expression, evaluated at export with the time environment bound (t, tick, beat, bar, cycle, phase, bpm, dur) plus every (control …) id. Two origin forms name a landmark instead of a literal: (since (start chorus)) is signed musical beats since it, negative before it, and (progress (start close) (end close) :outside clamp) is 0 at the first and 1 at the second, clamped, or unbounded with :outside extend. They may sit anywhere in a compound expression, and at export each lowers to a pacer expression over beat — (- beat N) for a since, a normalized window for a progress — in a score whose beat is the musical beat; a score with no exact lowering refuses them with origin_unsupported.")))
 
   (form :name phrase
-    :description "A reusable fragment: lanes with content, placed by a (clip …). A phrase's lanes carry content only — :from inside one is phrase_lane_bound, a clip inside one is clip_nested, and :target is ignored (the placing lane's target applies)."
+    :description "A reusable fragment: lanes with content, placed by a (clip …) on one lane or as a unit by a (place …). A phrase's lanes carry content only — :from inside one is phrase_lane_bound, a clip inside one is clip_nested, and :target is ignored (the placing lane's target, or the place's bind, applies)."
     :positional phrase-section
     (key :name name :type phrase-name
-      :description "This phrase's name, referenced by a clip's :phrase.")
-    (key :name length :type position
-      :description "The phrase's length. A clip that repeats places one copy per :length."))
+      :description "This phrase's name, referenced by a clip's and a place's :phrase.")
+    (key :name length :type position-literal
+      :description "The phrase's length, always a literal — phrase positions are local to phrase zero, and a phrase holds no landmark to relate to. A clip or a place that repeats plays one copy per :length."))
+
+  (form :name place
+    :description "One phrase convened as a unit: every lane the binds name is placed together, once per repetition. This is the placement a clip cannot spell — one phrase, several targets — and the one an events lane writes through. Binds are checked over the finished document (checks.zig): a bind names a lane of the phrase (bind_lane_missing), every lane of the phrase is bound and to any one target only once (bind_lane_count), a computed lane is never placed (bind_lane_kind), an events lane's bind carries :output and :idle and no other bind does (bind_output_invalid), the idle value fits the target's arity (bind_arity_mismatch), an output the mirrored pacer manifest does not advertise is event_output_unsupported, and two writers that would fight over one target are place_writer_conflict."
+    :positional place-section
+    (key :name phrase :type phrase-ref
+      :description "Which phrase to place: every lane a bind names must be one of its lanes.")
+    (key :name at :type position
+      :description "Where the placement starts: a literal, or a relation — `(start chorus -1b)`.")
+    (key :name repeat :type repeat-count :optional true :default 1
+      :description "How many times the phrase plays, one copy per its :length.")
+
+    ; The bind is slot-local to a place for the same reason a note is to a
+    ; lane: it means nothing anywhere else. The head-set above narrows the
+    ; slot to exactly this one.
+    (form :name bind
+      :description "One lane of the placed phrase, and the pacer target it writes. A lane may bind to several different targets (the packet and the age of one schedule), never to the same one twice."
+      (key :name lane :type bind-lane
+        :description "The phrase lane this bind places — its :name. A name the phrase does not declare is bind_lane_missing.")
+      (key :name target :type lane-target
+        :description "The pacer target the lane writes.")
+      (key :name output :type event-output :optional true
+        :description "An EVENTS lane's bind only: which lanes the trigger writes. Omitted on a curve or notes lane, where an output is bind_output_invalid.")
+      (key :name idle :type keyframe-value :optional true
+        :description "An EVENTS lane's bind only: what the target holds before the first event. A scalar, or a vector whose component count is the target's arity (4 when the document does not declare the target).")))
 )

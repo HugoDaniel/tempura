@@ -1,0 +1,19 @@
+; The two arity disagreements, each at the :idle value that could not
+; fit: a packet idle three components wide against a target declared
+; arity 4, and an age output against a declared arity 4 target (age is
+; one lane and needs a scalar).
+(timeline :title "Place arity errors" :length 16b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+
+(target :name jumpPacket :arity 4)
+(target :name jumpAge :arity 4)
+
+(phrase :name jump :length 8b
+  (lane :name launch :kind events (event :at 0b))
+  (lane :name age :kind events (event :at 0b)))
+
+(place :phrase jump :at 0b
+  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0])
+  (bind :lane age :target jumpAge :output age :idle -1))

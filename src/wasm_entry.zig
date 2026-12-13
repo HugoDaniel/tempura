@@ -18,12 +18,15 @@
 //! ```
 //! doc        1 MiB  ← host writes document text   (tpr_docPtr/tpr_docCap)
 //! file       4 MiB  ← host writes .mid/.it bytes   (tpr_filePtr/tpr_fileCap)
-//! op        64 KiB  ← host writes operation JSON   (tpr_opPtr/tpr_opCap)
+//! op        64 KiB  ← host writes operation JSON,  (tpr_opPtr/tpr_opCap)
+//!                     an action list, a transaction
 //! text       4 MiB  → module writes the document   (tpr_textPtr/tpr_text)
 //! out        4 MiB  → module writes actions, a     (tpr_outPtr/tpr_outCap)
-//!                     score, or a built file
+//!                     score, a built file, or the
+//!                     document's revision
 //! timeline 256 KiB  → module writes 'TPTL'         (tpr_timelinePtr/tpr_timeline)
-//! map      256 KiB  → module writes 'TPMP'         (tpr_mapPtr/tpr_mapCap)
+//! map      256 KiB  → module writes 'TPMP' or      (tpr_mapPtr/tpr_mapCap)
+//!                     'TPOR'
 //! playhead   4 KiB  → module writes 'TPPH'         (tpr_playheadPtr/tpr_at, tpr_atTick)
 //! diags     64 KiB  → module writes 'TPDG'         (tpr_diagPtr/tpr_diagLen)
 //! heap              ← the schema, the document, the derivation, the
@@ -49,8 +52,8 @@
 //!
 //! ## Lifecycle
 //!
-//! `tpr_load(len)`, `tpr_loadFile(kind, len)`, `tpr_attachAnchor(len)` and
-//! `tpr_apply(len)` return a status:
+//! `tpr_load(len)`, `tpr_loadFile(kind, len)`, `tpr_attachAnchor(len)`,
+//! `tpr_apply(len)`, `tpr_transaction(len)` and `tpr_undo()` return a status:
 //!
 //!   0 ok — the document is live and nothing is wrong with it;
 //!   1 diagnostics — read the `'TPDG'` blob;
@@ -95,7 +98,11 @@
 //! never remove or re-type an export; bump `tpr_abiVersion` if the
 //! contract itself must change. `'TPMP'` and its `tpr_*` pair are an
 //! APPEND in that sense (T1's map, plan 08's ruling), so the version
-//! stays 1.
+//! stays 1. So are `tpr_revision`, `tpr_transaction` and `tpr_undo` (the
+//! Tide plan's revision-checked transaction): three more names at the end
+//! of the table, 29 become 32, and nothing before them moves. So is
+//! `tpr_exportScoreOrigins` (the versioned companion to `'TPMP'`): 32
+//! become 33, appended, and the map's own bytes never read it.
 
 const std = @import("std");
 const sjon = @import("sjon");
@@ -327,6 +334,18 @@ fn dropPending() void {
     }
 }
 
+/// The last transaction that COMMITTED through `tpr_transaction`: the
+/// document it started from and the revisions either side of it. What
+/// `tpr_undo` gives back, once, while the document is still the one that
+/// transaction left — and nothing a later `tpr_apply` or `tpr_load` has to
+/// keep current, because the revision check is what refuses it.
+var history: ?edit.History = null;
+
+fn dropHistory() void {
+    if (history) |*h| h.deinit();
+    history = null;
+}
+
 fn unload() void {
     dropPending();
     if (state) |*s| {
@@ -365,17 +384,7 @@ fn buildState(
     }
     const live_schema = liveSchema() orelse return error.OutOfMemory;
 
-    // One entry at most, and the resolver is always PRESENT: that is
-    // what turns a file this instance cannot read into
-    // `anchor_unavailable` rather than into silence (plan 10's row).
-    var entries: [1]doc.Memory.Entry = undefined;
-    var table: doc.Memory = .{ .entries = entries[0..0] };
-    if (anchor_path) |p| {
-        entries[0] = .{ .path = p, .bytes = anchor_bytes.? };
-        table = .{ .entries = entries[0..1] };
-    }
-
-    var result = try doc.fromSource(gpa, live_schema, source, doc.memory(&table));
+    var result = try loadDoc(gpa, live_schema, source, anchor_path, anchor_bytes);
     errdefer result.deinit();
     const derived = try time.derive.derive(gpa, &result.doc);
     return .{
@@ -386,6 +395,83 @@ fn buildState(
         .result = result,
         .derived = derived,
     };
+}
+
+/// `doc.fromSource` over this module's one-entry anchor table: the load
+/// every document here is opened by — a lifecycle verb's `buildState`, and
+/// the transaction's loader for the text a step produced.
+///
+/// One entry at most, and the resolver is always PRESENT: that is what
+/// turns a file this instance cannot read into `anchor_unavailable` rather
+/// than into silence (plan 10's row).
+fn loadDoc(
+    load_gpa: std.mem.Allocator,
+    live_schema: *const Schema,
+    source: [:0]const u8,
+    anchor_path: ?[]u8,
+    anchor_bytes: ?[]u8,
+) error{OutOfMemory}!doc.Result {
+    var entries: [1]doc.Memory.Entry = undefined;
+    var table: doc.Memory = .{ .entries = entries[0..0] };
+    if (anchor_path) |p| {
+        entries[0] = .{ .path = p, .bytes = anchor_bytes.? };
+        table = .{ .entries = entries[0..1] };
+    }
+    return doc.fromSource(load_gpa, live_schema, source, doc.memory(&table));
+}
+
+/// The file the live document is arranged around, borrowed for the length
+/// of a transaction: a step's document is opened with the same anchor.
+const Anchor = struct { path: ?[]u8, bytes: ?[]u8 };
+
+/// The transaction's loader (`edit.transaction.Loader`): the load
+/// `buildState` makes, over the text a step produced.
+///
+/// What this module says of a text is TWO reports, not one — the load's
+/// and the derivation's (`install`) — so both are joined here: a document
+/// can load clean and still fail to derive (a clip whose repeats reach
+/// past the grid ceiling), and `tpr_transaction` answers `ok` only for a
+/// document `tpr_load` would have answered `ok` for. The transaction
+/// refuses a step whose document carries any error, so the derivation's
+/// errors are what stop it, with their own words.
+fn openHere(
+    ctx: *const anyopaque,
+    load_gpa: std.mem.Allocator,
+    source: [:0]const u8,
+) error{OutOfMemory}!*doc.Result {
+    const anchor: *const Anchor = @ptrCast(@alignCast(ctx));
+    const live_schema = liveSchema() orelse return error.OutOfMemory;
+    const result = try load_gpa.create(doc.Result);
+    errdefer load_gpa.destroy(result);
+    result.* = try loadDoc(load_gpa, live_schema, source, anchor.path, anchor.bytes);
+    errdefer result.deinit();
+
+    var derived = try time.derive.derive(load_gpa, &result.doc);
+    defer derived.deinit();
+    for (derived.diags.items()) |d| {
+        if (d.severity == .err) try result.diags.extend(&.{d});
+    }
+    return result;
+}
+
+/// The live document's state built over ANOTHER text. The anchor rides
+/// across: an edit changes the document's text, not which file it is
+/// arranged around. Takes ownership of `source`; the state it answers owns
+/// all three, and on failure nothing is left and the live state is
+/// untouched.
+fn rebuild(s: *const State, source: [:0]u8) error{OutOfMemory}!State {
+    var source_mine = true;
+    errdefer if (source_mine) gpa.free(source);
+    const path = if (s.anchor_path) |old| try gpa.dupe(u8, old) else null;
+    var path_mine = true;
+    errdefer if (path_mine) {
+        if (path) |p| gpa.free(p);
+    };
+    const bytes = if (s.anchor_bytes) |old| try gpa.dupe(u8, old) else null;
+    // From here `buildState` owns all three, on success and on failure alike.
+    source_mine = false;
+    path_mine = false;
+    return buildState(source, path, bytes, null);
 }
 
 /// Swap a freshly built state in, encode its diagnostics, and answer.
@@ -531,9 +617,9 @@ export fn tpr_fileCap() u32 {
     return FILE_CAP;
 }
 
-/// The op zone: `OP_CAP` bytes (64 KiB) the host writes an operation or
-/// an action list into before `tpr_plan` or `tpr_apply`. Static; read
-/// only during that call.
+/// The op zone: `OP_CAP` bytes (64 KiB) the host writes an operation, an
+/// action list or a transaction into before `tpr_plan`, `tpr_apply` or
+/// `tpr_transaction`. Static; read only during that call.
 export fn tpr_opPtr() [*]u8 {
     return &op_buffer;
 }
@@ -551,15 +637,16 @@ export fn tpr_textPtr() [*]const u8 {
     return &text_buffer;
 }
 
-/// The out zone: where `tpr_plan`, `tpr_exportScore` and `tpr_build`
-/// write, `OUT_CAP` bytes (4 MiB) shared by all three. The host reads
-/// it; an answer is valid until the next of the three writes it.
+/// The out zone: where `tpr_plan`, `tpr_revision`, `tpr_exportScore` and
+/// `tpr_build` write, `OUT_CAP` bytes (4 MiB) shared by all four. The host
+/// reads it; an answer is valid until the next of them writes it.
 export fn tpr_outPtr() [*]const u8 {
     return &out_buffer;
 }
 
 /// The out zone's capacity, `OUT_CAP`: the longest plan, score or file a
 /// call hands back. A longer one is 0 and a reason in the `'TPDG'` blob.
+/// (A revision is always 64 bytes.)
 export fn tpr_outCap() u32 {
     return OUT_CAP;
 }
@@ -570,14 +657,17 @@ export fn tpr_timelinePtr() [*]const u8 {
     return &timeline_buffer;
 }
 
-/// The map zone: `'TPMP'` as `tpr_exportScoreMap` wrote it, `MAP_CAP`
-/// bytes (256 KiB). Valid until the next `tpr_exportScoreMap`.
+/// The map zone: `'TPMP'` as `tpr_exportScoreMap` wrote it, or `'TPOR'` as
+/// `tpr_exportScoreOrigins` did, `MAP_CAP` bytes (256 KiB). Valid until
+/// the next one of either — the two companions share the zone, so a host
+/// reads (or copies) the map before asking for the origins.
 export fn tpr_mapPtr() [*]const u8 {
     return &map_buffer;
 }
 
-/// The map zone's capacity, `MAP_CAP`: the largest position map the verb
-/// hands back. Past it the answer is 0 and a reason in the `'TPDG'` blob.
+/// The map zone's capacity, `MAP_CAP`: the largest map or companion the
+/// verbs hand back. Past it the answer is 0 and a reason in the `'TPDG'`
+/// blob.
 export fn tpr_mapCap() u32 {
     return MAP_CAP;
 }
@@ -864,10 +954,11 @@ export fn tpr_plan(len: u32) u32 {
 }
 
 /// The first byte that is not whitespace, or 0 for an empty payload —
-/// which of `tpr_apply`'s two textual spellings arrived. `[` and `{` are
-/// the only two answers a well-formed payload gives; anything else falls
+/// which of `tpr_apply`'s textual spellings arrived. `[` and `{` are the
+/// only two answers a well-formed payload gives; anything else falls
 /// through to the operation reader, whose complaint about it is the one a
-/// host wants to read.
+/// host wants to read. A `{` is then either an operation or a handed-back
+/// list, told apart by its `"actions"` member.
 fn firstToken(payload: []const u8) u8 {
     for (payload) |c| {
         if (!std.ascii.isWhitespace(c)) return c;
@@ -912,13 +1003,19 @@ fn planOp(s: *State, op_json: []const u8) error{OutOfMemory}!?edit.Plan {
 ///     sequences by (the operation, `"root"`+`"path"`, `"index"`) are
 ///     read out of them.
 ///   * a JSON OBJECT — one operation in the `--op` grammar, planned and
-///     applied in a single call (the CLI's `edit --op`).
+///     applied in a single call (the CLI's `edit --op`); or, when it
+///     carries an `"actions"` member, that list beside the revision it was
+///     made at: `{"revision": "<64 hex>", "actions": […]}`, what
+///     `Tempura.plan()`'s result hands a host to give back.
 ///
 /// An action list is read against the CURRENT document, so a host that
 /// edited the text underneath a plan gets whatever those addresses now
 /// name: "a path plus a root is an address, and an address is where a
 /// node is, not which node it is" (SJON §11.2). That is the risk the
-/// spelling carries, and `len == 0` is the spelling that does not.
+/// spelling carries, and `len == 0` is the spelling that does not. So is
+/// a list handed back WITH its revision: against any other text it is
+/// `plan_stale` — status 1, both revisions in the blob, the document
+/// untouched — and a bare array keeps committing the way it always has.
 ///
 /// A plan that was REFUSED never reaches the document: status 1, the
 /// reason in the `'TPDG'` blob, and the document exactly as it was.
@@ -932,8 +1029,13 @@ export fn tpr_apply(len: u32) u32 {
         break :blk if (pending) |*held| held else return @intFromEnum(Status.bad_call);
     } else blk: {
         const payload = op_buffer[0..len];
-        planned = if (firstToken(payload) == '[')
-            edit.fromActionsJson(gpa, payload) catch return @intFromEnum(Status.oom)
+        const scan: edit.scan.Scan = .{ .src = payload };
+        const token = firstToken(payload);
+        // A list — or a list beside its revision: an object WITH "actions".
+        const list = token == '[' or
+            (token == '{' and scan.member(scan.skipWs(0), "actions") != null);
+        planned = if (list)
+            edit.fromHandedJson(gpa, payload) catch return @intFromEnum(Status.oom)
         else
             planOp(s, payload) catch return @intFromEnum(Status.oom);
         break :blk if (planned) |*fresh| fresh else return @intFromEnum(Status.diagnostics);
@@ -963,20 +1065,138 @@ export fn tpr_apply(len: u32) u32 {
         return @intFromEnum(Status.diagnostics);
     }
 
-    // The anchor rides across: an edit changes the document's text, not
-    // which file it is arranged around.
-    const path = if (s.anchor_path) |old| gpa.dupe(u8, old) catch {
-        gpa.free(source);
-        return @intFromEnum(Status.oom);
-    } else null;
-    const bytes = if (s.anchor_bytes) |old| gpa.dupe(u8, old) catch {
-        gpa.free(source);
-        if (path) |x| gpa.free(x);
-        return @intFromEnum(Status.oom);
-    } else null;
-
-    const next = buildState(source, path, bytes, null) catch return @intFromEnum(Status.oom);
+    const next = rebuild(s, source) catch return @intFromEnum(Status.oom);
     return install(next);
+}
+
+// ---------------------------------------------------------------------------
+// Exports — the transaction
+// ---------------------------------------------------------------------------
+
+/// The live document's revision (`edit.revision`): the SHA-256 of its
+/// bytes as 64 lowercase hex characters, at `tpr_outPtr`, NUL-terminated.
+/// Answers 64 — or 0 with the reason in the `'TPDG'` blob when nothing is
+/// loaded.
+///
+/// A host computes the same 64 characters itself (`crypto.createHash` over
+/// the text `tpr_text` gave it), so this is the module naming the revision
+/// of what it holds: what a host writes as a transaction's `"revision"`,
+/// and what `Tempura.plan()` reports beside a plan for a host that hands
+/// the actions back later.
+///
+/// It writes the OUT zone: read a plan's actions (`tpr_plan`) before
+/// asking for the revision.
+export fn tpr_revision() u32 {
+    const s = live() orelse return notLoaded();
+    const hex = edit.revision.revision(s.source);
+    out_buffer[hex.len] = 0;
+    return fill(&out_buffer, &hex);
+}
+
+/// Several operations as ONE transaction. The payload at `tpr_opPtr` is a
+/// JSON object, at most `OP_CAP` bytes (64 KiB) — a longer length is a
+/// bad call:
+///
+///     {"ops": [<operation>…], "revision": "<64 hex>"}
+///
+/// `"ops"` is the `--op` grammar, in order, and never empty; `"revision"`
+/// is optional and names the revision the document must be at (`tpr_revision`
+/// spells one). Each operation is planned over the document the one before
+/// it PRODUCED — reopened from its own text, as `tpr_apply` reloads — and
+/// the document is committed only if every step's opens clean, which here
+/// means loading with no error and deriving with none.
+///
+/// Returns a `Status`. `ok`: the live document is the transaction's, and
+/// the module remembers the transaction for `tpr_undo`. `diagnostics`: a
+/// step was refused, did not open, or the revision did not match — the
+/// `'TPDG'` blob names the step, then carries that step's diagnostics, and
+/// the live document is untouched (a plan held from `tpr_plan` is dropped
+/// with it). `bad_call`: the payload is not that object, or nothing is
+/// loaded. `oom`.
+export fn tpr_transaction(len: u32) u32 {
+    if (len > OP_CAP) return @intFromEnum(Status.bad_call);
+    const s = live() orelse return @intFromEnum(Status.bad_call);
+    var ask = switch (edit.transaction.readAsk(gpa, op_buffer[0..len]) catch
+        return @intFromEnum(Status.oom))
+    {
+        .ask => |read| read,
+        .bad => return @intFromEnum(Status.bad_call),
+    };
+    defer ask.deinit(gpa);
+    // From here the document may change, so a plan held against it is spent.
+    dropPending();
+
+    const anchor: Anchor = .{ .path = s.anchor_path, .bytes = s.anchor_bytes };
+    var outcome = edit.run(gpa, s.source, ask.ops, .{
+        .loader = .{ .ctx = &anchor, .load = openHere },
+        .opened = &s.result,
+        .expect = ask.expect,
+    }) catch return @intFromEnum(Status.oom);
+    defer outcome.deinit();
+
+    switch (outcome) {
+        // The step, then its own diagnostics — `say` publishes its reason
+        // first and `also` after it.
+        .refused => |*r| {
+            _ = say(&r.diags, "step {d} of {d} {s}; the document is as it was", .{
+                r.step + 1, ask.ops.len, r.why.says(),
+            });
+            return @intFromEnum(Status.diagnostics);
+        },
+        .done => |*d| {
+            // Validated before unload: the new document, and what is
+            // remembered of the transaction, exist before the live one goes.
+            const source = gpa.dupeZ(u8, d.text) catch return @intFromEnum(Status.oom);
+            var next = rebuild(s, source) catch return @intFromEnum(Status.oom);
+            const kept = d.history(gpa, s.source) catch {
+                next.deinit();
+                return @intFromEnum(Status.oom);
+            };
+            dropHistory();
+            history = kept;
+            return install(next);
+        },
+    }
+}
+
+/// One step back: the document as it was before the last transaction that
+/// COMMITTED through `tpr_transaction`. No payload. Returns a `Status`:
+/// `diagnostics` with `plan_stale` when the live document is no longer the
+/// one that transaction left — the document untouched; `bad_call` when no
+/// transaction is remembered; otherwise the state built from the
+/// remembered text is installed — through `buildState`, as `tpr_apply`
+/// installs, the anchor riding across — and `install`'s status answered.
+///
+/// One level, and no redo: the module remembers ONE transaction, replaced
+/// by the next that commits. The memory is KEPT after a successful undo
+/// rather than dropped, because the revision check is what makes a second
+/// `tpr_undo` safe: the document now stands at the transaction's `before`,
+/// so the same call is `plan_stale` and nothing happens.
+export fn tpr_undo() u32 {
+    const s = live() orelse return @intFromEnum(Status.bad_call);
+    const kept = if (history) |*h| h else return @intFromEnum(Status.bad_call);
+    // The check and the answer are one call (`edit.undo`): there is no
+    // moment between asking whether the document is current and restoring.
+    var restored = (edit.undo(gpa, kept, s.source) catch
+        return @intFromEnum(Status.oom)) orelse
+        return undoStale(kept, s.source);
+    defer restored.deinit();
+
+    const source = gpa.dupeZ(u8, restored.text) catch return @intFromEnum(Status.oom);
+    const next = rebuild(s, source) catch return @intFromEnum(Status.oom);
+    return install(next);
+}
+
+/// `tpr_undo`'s refusal, said: `plan_stale`, naming the revision the
+/// transaction left and the one the document is at. Answers
+/// `Status.diagnostics` with the document untouched.
+fn undoStale(kept: *const edit.History, current: []const u8) u32 {
+    var report: Diag.List = .init(gpa);
+    defer report.deinit();
+    edit.revision.sayStale(&report, "this undo", kept.after, edit.revision.revision(current)) catch
+        return @intFromEnum(Status.oom);
+    publishDiags(.operation, &report);
+    return @intFromEnum(Status.diagnostics);
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,6 +1270,35 @@ export fn tpr_exportScoreMap(flags: u32) u32 {
     const blob = TprAbi.encodeMap(result.map, &map_buffer) catch {
         const len = TprAbi.mapEncodedLen(result.map);
         return tooBig("position map", len, MAP_CAP, &result.diags);
+    };
+    publishDiags(.operation, &result.diags);
+    return @intCast(blob.len);
+}
+
+/// `'TPOR'` at `tpr_mapPtr`: the versioned companion to the position map,
+/// written into the SAME zone — so a host asks for it right after the map
+/// it companions, and the map is valid only until this call. Call it with
+/// the same flags as `tpr_exportScore`/`tpr_exportScoreMap`: both verbs run
+/// the same deterministic export, so every span indexes the document those
+/// calls read. Returns the blob's length; 0 when nothing is loaded, the
+/// score is refused (`refuseScore`), or the blob is past `MAP_CAP`, which
+/// the `'TPDG'` blob says. Fills ONLY the map zone; `'TPMP'`'s bytes never
+/// read the companion.
+export fn tpr_exportScoreOrigins(flags: u32) u32 {
+    const s = live() orelse return notLoaded();
+    if (doc.conductedPlaceholder(&s.result.doc)) return refuseScore(s);
+
+    var result = exporter.exportScore(
+        gpa,
+        &s.result.doc,
+        &s.derived,
+        s.hints(),
+        scoreOptions(flags),
+    ) catch return outOfMemory("exporting the score origins");
+    defer result.deinit();
+    const blob = TprAbi.encodeOrigins(&result.origins, &map_buffer) catch {
+        const len = TprAbi.originsEncodedLen(&result.origins);
+        return tooBig("origins companion", len, MAP_CAP, &result.diags);
     };
     publishDiags(.operation, &result.diags);
     return @intCast(blob.len);

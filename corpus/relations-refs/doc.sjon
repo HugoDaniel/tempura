@@ -1,0 +1,20 @@
+; The reference classes. A relation naming a section no form declares and
+; one naming a cue id no form declares are SJON's `not_cross_ref`; a
+; second cue under one `:id` and a second section under one name are its
+; `duplicate_cross_ref_target` — the first declaration is the landmark,
+; both forms stay in the document. All four ride as one `sjon_diagnostic`
+; each, with SJON's own spans and messages.
+(timeline :length 8bar)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0q :sig [4 4])
+
+(section :name here :at 0b :dur 4b)
+(section :name after :at (start missing) :dur 1b)
+
+(cue :id a :name "a" :at (at-cue nope))
+(cue :id dup :name "first" :at 1b)
+(cue :id dup :name "second" :at 2b)
+
+(section :name twice :at 8b :dur 1b)
+(section :name twice :at 12b :dur 1b)

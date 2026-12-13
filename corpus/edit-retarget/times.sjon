@@ -1,0 +1,47 @@
+; `retarget`: the relations a selection reaches re-pointed at another
+; landmark, on the design input itself (a SYMLINK to
+; `docs/plans/tide/proposed.sjon`, as `edit-retime-landmark` reads it).
+; A relation keeps its edge and its offset — only the landmark's NAME
+; changes — so the write is the smallest there is: a `replace` of the
+; landmark token where the author wrote it. One beat is 46 126 080 ticks.
+;
+; 1. `zoom`'s two keyframes are written on `close`: its settle on the
+;    start, its pullback a beat before the end. Onto `wide` both tokens
+;    change and nothing else does — `(end close -1b)` comes back
+;    `(end wide -1b)`.
+(plan retarget :args (a :sel (s :lanes [zoom]) :to wide))
+
+; 2. The same lane with `"edge":"end"`: the settle is a `(start …)` and is
+;    not asked; only the pullback is re-pointed.
+(plan retarget :args (a :sel (s :lanes [zoom]) :to wide :edge end))
+
+; 3. A formula lane has no content targets — naming the lane is the
+;    question. `hit-time`'s origin is a cue: `(at-cue accent)` onto the
+;    `call` cue, the lane otherwise byte for byte.
+(plan retarget :args (a :sel (s :lanes [hit-time]) :to call))
+
+; 4. `sea-time`'s `(since (start close))` is the second child of a
+;    `(+ …)`: its landmark token sits at `["expr",1,0,0]`, and the
+;    `(+ 17 …)` around it is untouched.
+(plan retarget :args (a :sel (s :lanes [sea-time]) :to chorus))
+
+; 5. A section's `:until` through `"kinds"`: `wide` closes where the
+;    chorus opens.
+(plan retarget :args (a :sel (s :kinds [section] :range [0 46126080]) :to chorus))
+
+; …and the refusals, each before anything is written. A landmark that is
+; not there is `edit_reference_dangling`, at the token of the first
+; relation it would have rewritten.
+(plan retarget :args (a :sel (s :lanes [zoom]) :to intake))
+
+; `close :until (start chorus)` onto `wide` would move `close`'s end to
+; the start of the piece — and `zoom`'s pullback, a beat before that end
+; and left as written, would open before the timeline. The dependent is
+; refused first (`position_negative`), where the loader says it; the
+; section that would then close early is not said beside it.
+(plan retarget :args (a :sel (s :kinds [section] :range [738017280 738017281]) :to wide))
+
+; The launch trigger is `(start chorus -1b)`; onto `wide` its written
+; offset would open a beat before the timeline — `position_negative`,
+; naming the relation it would have written.
+(plan retarget :args (a :sel (s :kinds [place]) :to wide))

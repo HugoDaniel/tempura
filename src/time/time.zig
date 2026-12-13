@@ -16,6 +16,11 @@ pub const Pos = @import("Pos.zig");
 /// The tempo and meter maps: seconds and bars over the grid.
 pub const TimeMap = @import("TimeMap.zig");
 
+/// Relations — a position written against a landmark (`(start close)`,
+/// `(end close -1b)`, `(at-cue accent)`) — and the one resolver that
+/// settles every landmark of a document in dependency order.
+pub const Relations = @import("Relations.zig");
+
 /// `Doc` → `Derived`: the three conductors, the content in ticks.
 pub const derive = @import("derive.zig");
 
@@ -26,6 +31,7 @@ test {
     _ = Grid;
     _ = Pos;
     _ = TimeMap;
+    _ = Relations;
     _ = derive;
     _ = Playhead;
 }

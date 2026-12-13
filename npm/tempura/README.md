@@ -55,6 +55,7 @@ t.atTick(184504320n); // the same answer, asked on the grid
 t.snap(1000n, 'q16'); // the nearest grid line under the meter in force
 t.exportScore(); // the pacer score this arrangement conducts
 t.exportScoreMap(); // each emitted position: its score span and the document node it came from
+t.exportScoreOrigins(); // the companion: what each span is, what placed it, every origin
 t.build('mid'); // the document as a file, residue attached
 ```
 
@@ -96,12 +97,32 @@ t.text; // the edited document, its layout preserved
 A plan the engine refused is the empty action list `[]` with the reason in
 `diagnostics`, and it never reaches the document.
 
+Several operations are one transaction, all of them or none: each is planned
+over the document the one before it produced, and the document is written
+only if every step's opens clean. A document's `revision()` is the SHA-256 of
+its text, so a host can tell when the document has moved under a plan.
+
+```js
+const before = t.revision();
+t.applyTransaction(
+  [ops.rename({ what: 'section', from: 'close', to: 'intake' }), ops.reorder({ name: 'intake', after: 'chorus' })],
+  { revision: before }, // …only while the document is still at that revision
+);
+t.undo(); // one step back, only while the document is what the transaction left
+```
+
+`applyTransaction()` and `undo()` answer what `apply()` answers: `ok` is false
+and `diagnostics` says why when a step was refused or the document has moved
+on. `plan()` reports the `revision` its actions were made against, and
+`apply({ revision, actions })` commits that pair on that document alone.
+
 ## The blobs
 
-`@mr_hugo/tempura/blobs` exports the four decoders for a host that drives the `tpr_*`
+`@mr_hugo/tempura/blobs` exports the five decoders for a host that drives the `tpr_*`
 exports itself through `t.exports`: `decodeTimeline` (`'TPTL'`),
-`decodePlayhead` (`'TPPH'`), `decodeMap` (`'TPMP'`) and `decodeDiagnostics`
-(`'TPDG'`). They mirror `src/TprAbi.zig`, which is the format's definition.
+`decodePlayhead` (`'TPPH'`), `decodeMap` (`'TPMP'`), `decodeOrigins`
+(`'TPOR'`) and `decodeDiagnostics` (`'TPDG'`). They mirror
+`src/TprAbi.zig`, which is the format's definition.
 
 The map is the source-map seam: `t.exportScoreMap()` answers one record per
 emitted position with a `text` span into the score and the `doc` span (or
@@ -109,6 +130,16 @@ spans, when the export merged onsets or tempo points) it came from. Hand a
 `doc` span to SJON's `sjon_address_of_span` over the document text and the
 edit engine has an address to land on; call `exportScore()` and
 `exportScoreMap()` with the same options, because both run the same export.
+
+The companion says what the map's spans *are*: `t.exportScoreOrigins()`
+answers one write per mapped position that has something to say — its
+`entry` indexes the map's records — with each contributing span's `role`
+(and, on the four relation roles, the `edge` it lands on), and for a placed
+write the `(place …)`, `(bind …)`, phrase child and repeat that put it
+there. It also answers every formula lane origin the export lowered, with
+the tick each end landed on and the form that declares its landmark. The
+map and the companion share wasm's map zone, so read (or copy) the map
+first, then ask for the origins with the same options.
 
 ## Licence
 

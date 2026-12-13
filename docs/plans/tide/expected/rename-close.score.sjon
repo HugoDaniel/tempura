@@ -1,0 +1,40 @@
+; exported from rename-close.sjon (conductor: none, 11 lanes, 3 sections) by tempura 0.1.0
+; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
+(transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
+(tempo :at 4bar :bpm 166)
+; cue "Drum accent" — bar 6
+(scene :name wide   :at 0bar :dur 4bar)
+(scene :name chorus :at 6bar :dur 7bar)
+(scene :name intake :at 4bar :dur 2bar)
+(track :target stageLook
+  (key :at 0bar :value 0 :ease hold)
+  (key :at 6bar :value 1 :ease hold))
+(track :target callAge :expr (- beat 8))
+(track :target hitAge :expr (- beat 24))
+(track :target seaBeat :expr (+ 17 (- beat 16)))
+(track :target zoom
+  (key :at 4bar :value 1 :ease linear)
+  (key :at 23b :value 2.8 :ease in-out-sine))
+(track :target pullback
+  (key :at 6bar :value 0 :ease linear)
+  (key :at 7bar :value 1 :ease in-out-sine))
+(track :target formation
+  (key :at 0bar :value 0 :ease hold)
+  (key :at 30.5b :value 1 :ease hold)
+  (key :at 38.5b :value 2 :ease hold))
+(track :target jumpPacket
+  (key :at 0bar :value [0 -1 0 -1] :ease hold))
+(trigger :target jumpPacket :at [23b 31b 39b])
+(track :target recall
+  (key :at 23b :value 0 :ease hold)
+  (key :at 7bar :value 0 :ease hold)
+  (key :at 30b :value 1 :ease in-out-cubic)
+  (key :at 31b :value 0 :ease hold)
+  (key :at 9bar :value 0 :ease hold)
+  (key :at 38b :value 1 :ease in-out-cubic)
+  (key :at 39b :value 0 :ease hold)
+  (key :at 11bar :value 0 :ease hold)
+  (key :at 46b :value 1 :ease in-out-cubic))
+(track :target calm
+  (key :at 12bar :value 0 :ease linear)
+  (key :at 51b :value 1 :ease in-out-sine))

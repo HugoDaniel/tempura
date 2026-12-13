@@ -1,0 +1,16 @@
+; The cycle classes: two cues waiting on each other, a section whose
+; `:until` closes on the start of a section that opens on that very end,
+; and a section that hangs off the cycle without being on it. The golden
+; pins reference_cycle once per node of the path, and reference_unresolved
+; once for the dependent that could not settle.
+(timeline :length 8bar)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0q :sig [4 4])
+
+(cue :id a :name "a" :at (at-cue b))
+(cue :id b :name "b" :at (at-cue a))
+
+(section :name x :at 0b :until (start y))
+(section :name y :at (end x) :dur 1b)
+(section :name dep :at (end x) :dur 1b)

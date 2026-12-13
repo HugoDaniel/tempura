@@ -1,0 +1,5 @@
+; Every way an origin is refused at load (see `doc.sjon`). The echo opens
+; with the report and its spans; the export lowers the one sound lane and
+; skips the other four, so the score loads.
+(at :tick 0)
+(export-score)

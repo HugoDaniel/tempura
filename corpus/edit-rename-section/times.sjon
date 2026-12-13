@@ -1,0 +1,17 @@
+; `rename` follows references: a section's `:name`, and the landmark
+; token of every relation naming it — on the design input itself (a
+; SYMLINK to `docs/plans/tide/proposed.sjon`, as `edit-retarget` reads
+; it). `close` is named four times — `wide`'s `:until`, `sea-time`'s
+; origin, `zoom`'s two keyframes — and declared once: five writes, each
+; the smallest there is (an offset is carried as written).
+;
+; 1. `close` onto `intake`: the declaration, then the four tokens.
+(plan rename :args (a :what section :from close :to intake))
+
+; …and the refusals, each before anything is written. A name another
+; section already holds is `edit_name_taken`, at that section's form: a
+; section's `:name` is the landmark every `(start …)` resolves to.
+(plan rename :args (a :what section :from close :to chorus))
+
+; A name no section holds is `edit_range_empty`, as it always was.
+(plan rename :args (a :what section :from nope :to intake))

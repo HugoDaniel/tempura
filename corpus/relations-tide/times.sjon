@@ -1,0 +1,12 @@
+; The Tide cut written with slice 1's relations (see `doc.sjon`). The
+; probes are the beats the relations land on: 16b (close opens), 23b (the
+; clips, a beat before the chorus), 24b (the chorus, the cut), 28b (the
+; pullback ends), 48b and 51b (the rest lane's two keys on `chorus`'s
+; end). The export is the literal twin's, cue comments aside.
+(export-score)
+(at :tick 738017280)
+(at :tick 1060899840)
+(at :tick 1107025920)
+(at :tick 1291530240)
+(at :tick 2214051840)
+(at :tick 2352430080)

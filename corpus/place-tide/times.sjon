@@ -1,0 +1,12 @@
+; The Tide design input itself: one phrase convened by a (place …), its
+; events lane bound to the packet target and its return curve to recall.
+; `(dump)` pins the canonical print — the placement stands between the
+; lanes it was written between — `(export-score)` pins the baseline's
+; writers, and the probes straddle the cut: one beat before the chorus,
+; the chorus, and the two bars after it where the launch still fires.
+(dump)
+(export-score)
+(at :tick 1060899840)
+(at :tick 1107025920)
+(at :tick 1153152000)
+(at :tick 1199278080)

@@ -1,0 +1,24 @@
+; A repeat count no host could pay for, on a legacy clip and on a
+; placement alike. `:repeat` has no maximum and the tick grid's ceiling
+; is too far away to be the bound, so each lane is counted BEFORE
+; anything is allocated for it: past a million items it places nothing
+; and says expansion_limit, at the clip and at the placement. The legal
+; placement beside them still places.
+(timeline :title "Expansion limit" :length 16b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+
+(phrase :name fill :length 8b
+  (lane :name looped :kind curve
+    (keyframe :at 0b :value 0)
+    (keyframe :at 2b :value 1)))
+(lane :name looped :kind curve :target looped
+  (clip :phrase fill :at 0b :repeat 4000000000))
+
+(phrase :name jump :length 8b
+  (lane :name launch :kind events (event :at 0b)))
+(place :phrase jump :at 0b :repeat 4000000000
+  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+(place :phrase jump :at 4b :repeat 2
+  (bind :lane launch :target secondPacket :output packet :idle [0 -1 0 -1]))

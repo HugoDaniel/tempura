@@ -1,0 +1,2 @@
+; The renderer's own claim: the placed notes are a native track.
+(build :kind mid)

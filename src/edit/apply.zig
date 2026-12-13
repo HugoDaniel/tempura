@@ -7,6 +7,7 @@ const sjon = @import("sjon");
 const Diag = @import("../Diag.zig");
 const Plan = @import("Plan.zig");
 const locate = @import("locate.zig");
+const revision_file = @import("revision.zig");
 
 const testing = std.testing;
 
@@ -80,6 +81,18 @@ pub const Applied = struct {
 /// JSON at all is refused the same way (see `Actions.read`), and so is a
 /// splice that would take the text past the ceiling, or a `text` already
 /// past it: the ceiling is SJON's, so its refusal is too.
+///
+/// ## A plan is committed against the text it was made against
+///
+/// A plan's addresses are places in the text its planner read
+/// (`Plan.revision`). Applied to another text they still splice — onto
+/// whatever now stands at those places — so that is refused before the
+/// first splice: `plan_stale`, naming the revision the plan was made
+/// against and the one `text` has, and the document comes back untouched.
+/// One question, asked here for every host: a plan a planner made carries
+/// its revision; a list a host handed back carries one when the host
+/// stated it (`Plan.fromHandedJson`'s object) and commits unchecked when
+/// it did not, as a bare list always has.
 pub fn apply(gpa: std.mem.Allocator, text: [:0]const u8, p: *const Plan.Plan) Error!Applied {
     return applyWithin(gpa, text, p, ceiling);
 }
@@ -107,13 +120,15 @@ fn applyWithin(
     errdefer diags.deinit();
     const whole = wholeOf(text);
 
+    // Before anything is spliced: a plan that states its revision is
+    // committed against that text and no other.
+    if (try staleReport(text, p, &diags)) return untouched(text, diags, &arena);
     if (text.len > limit) {
-        try diags.add(
-            .sjon_diagnostic,
-            .err,
+        try stands(
+            &diags,
             whole,
             "the document is {d} bytes, past SJON's file ceiling of {d}, so no edit can be " ++
-                "spliced into it; the document is left as it was",
+                "spliced into it",
             .{ text.len, limit },
         );
         return untouched(text, diags, &arena);
@@ -129,11 +144,10 @@ fn applyWithin(
     var actions: Actions = .{};
     defer actions.deinit(gpa);
     if (try actions.read(gpa, ordered)) |bad| {
-        try diags.add(
-            .sjon_diagnostic,
-            .err,
+        try stands(
+            &diags,
             whole,
-            "action {d} of the plan is not JSON ({s}); the document is left as it was",
+            "action {d} of the plan is not JSON ({s})",
             .{ bad.index, bad.why },
         );
         return untouched(text, diags, &arena);
@@ -147,21 +161,44 @@ fn applyWithin(
             return .{ .text = edited, .diags = diags, .arena = arena };
         },
         .refused => |why| {
-            try diags.add(.sjon_diagnostic, .err, whole, "SJON refused the edit: {s}", .{why});
+            try stands(&diags, whole, "SJON refused the edit: {s}", .{why});
             return untouched(text, diags, &arena);
         },
         .too_large => |over| {
-            try diags.add(
-                .sjon_diagnostic,
-                .err,
+            try stands(
+                &diags,
                 whole,
                 "action {d} of the plan would make the document {d} bytes, past SJON's file " ++
-                    "ceiling of {d}; the document is left as it was",
+                    "ceiling of {d}",
                 .{ over.index, over.len, limit },
             );
             return untouched(text, diags, &arena);
         },
     }
+}
+
+/// Every refusal here ends the same way — the document is exactly what
+/// the caller handed in — so that half of its sentence is spelled once.
+/// `what` says what SJON, or the plan's own text, did.
+fn stands(diags: *Diag.List, span: Diag.Span, comptime what: []const u8, args: anytype) Error!void {
+    return diags.add(
+        .sjon_diagnostic,
+        .err,
+        span,
+        what ++ "; the document is left as it was",
+        args,
+    );
+}
+
+/// `Plan.revision` against `text`: a plan that states its revision is
+/// committed against that text and no other. Adds the `plan_stale` report
+/// to `diags` and answers true when it did.
+fn staleReport(text: []const u8, p: *const Plan.Plan, diags: *Diag.List) Error!bool {
+    if (std.mem.eql(u8, &p.revision, &revision_file.unstated)) return false;
+    const found = revision_file.revision(text);
+    if (std.mem.eql(u8, &p.revision, &found)) return false;
+    try revision_file.sayStale(diags, "this plan", p.revision, found);
+    return true;
 }
 
 /// The span every refusal of the whole document carries: all of it, as
@@ -334,7 +371,7 @@ test "apply: a hand-written plan reaches the document byte for byte, comments in
     errdefer b.deinit();
 
     const lane: locate.Site = .{ .root = 1, .path = &.{} };
-    const first: locate.Site = .{ .root = 1, .path = &.{0} };
+    const first: locate.Site = .{ .root = 1, .path = &.{.{ .index = 0 }} };
     const cue: locate.Site = .{ .root = 2, .path = &.{} };
 
     try b.setKeyword(first, "vel", "120");
@@ -454,6 +491,45 @@ test "apply: an empty plan returns the document unchanged" {
     try testing.expectEqualStrings(fixture, applied.text);
 }
 
+test "apply: a replace under a keyword lands on the token and keeps every other byte" {
+    // `["expr",1,0,0]` is a formula lane's landmark token. A `replace` is
+    // lowered to ONE text edit over the target's own span (§11.6), so the
+    // compound expression around the token — and the comment inside it —
+    // are the author's bytes, untouched. The smallest edit a `retarget`
+    // makes.
+    const gpa = testing.allocator;
+    const source: [:0]const u8 =
+        \\(lane :name sea-time :kind formula :target seaBeat
+        \\  ; the pullback
+        \\  :expr (+ 17 (since (start close) ; the close
+        \\          )))
+        \\
+    ;
+    var b: Plan.Builder = .init(gpa);
+    errdefer b.deinit();
+    try b.replace(
+        .{ .root = 0, .path = &.{
+            .{ .key = "expr" }, .{ .index = 1 }, .{ .index = 0 }, .{ .index = 0 },
+        } },
+        "{\"$sym\":\"chorus\"}",
+    );
+
+    var p = try b.finish();
+    defer p.deinit();
+
+    var applied = try apply(gpa, source, &p);
+    defer applied.deinit();
+
+    try testing.expect(!applied.diags.hasErrors());
+    try testing.expectEqualStrings(
+        \\(lane :name sea-time :kind formula :target seaBeat
+        \\  ; the pullback
+        \\  :expr (+ 17 (since (start chorus) ; the close
+        \\          )))
+        \\
+    , applied.text);
+}
+
 test "apply: an action SJON refuses leaves the document alone and says so" {
     const gpa = testing.allocator;
     var b: Plan.Builder = .init(gpa);
@@ -482,8 +558,8 @@ test "apply: an action that is not JSON leaves the document alone and says so" {
     // `inf` is what `{d}` used to print for an f32 infinity; the builder
     // checks only that an action is one object, and this parse was
     // `unreachable`. A later action that is fine does not rescue it.
-    try b.setKeyword(.{ .root = 1, .path = &.{0} }, "vel", "120");
-    try b.setKeyword(.{ .root = 1, .path = &.{1} }, "value", "inf");
+    try b.setKeyword(.{ .root = 1, .path = &.{.{ .index = 0 }} }, "vel", "120");
+    try b.setKeyword(.{ .root = 1, .path = &.{.{ .index = 1 }} }, "value", "inf");
 
     var p = try b.finish();
     defer p.deinit();
@@ -570,6 +646,48 @@ test "apply: a splice that would grow the document past SJON's ceiling is refuse
     try expectRefusedWithin(&first, fixture.len - 1);
 }
 
+test "apply: a plan that states another revision is plan_stale, and the document stands" {
+    // The hazard (SJON §11.2): an address is where a node is. This plan
+    // was made against the fixture; committed against a text whose first
+    // bytes were padded away, its `root 1` would be another lane's
+    // neighbour — so it is refused before the first splice, naming both
+    // revisions, and the document comes back as it went in.
+    const gpa = testing.allocator;
+    const stale = revision_file.revision(fixture);
+    try testing.expect(!std.mem.eql(u8, &stale, &revision_file.unstated));
+
+    const moved = "; the fixture, one comment longer\n" ++ fixture;
+    try testing.expect(!std.mem.eql(u8, &stale, &revision_file.revision(moved)));
+
+    var b: Plan.Builder = .init(gpa);
+    errdefer b.deinit();
+    const lane: locate.Site = .{ .root = 1, .path = &.{} };
+    try b.setKeyword(.{ .root = 1, .path = &.{.{ .index = 0 }} }, "vel", "120");
+    try b.removePositional(lane, 2);
+    b.revision = stale;
+    var p = try b.finish();
+    defer p.deinit();
+    try testing.expectEqual(stale, p.revision);
+
+    var refused = try apply(gpa, moved, &p);
+    defer refused.deinit();
+    try testing.expectEqual(@as(usize, 1), refused.diags.count(.plan_stale));
+    try testing.expectEqual(@as(usize, 0), refused.diags.count(.sjon_diagnostic));
+    const said = refused.diags.items()[0];
+    try testing.expectEqual(Diag.Severity.err, said.severity);
+    try testing.expectEqual(Diag.Span{ .start = 0, .end = 0 }, said.span);
+    try testing.expect(std.mem.indexOf(u8, said.message, &stale) != null);
+    try testing.expect(std.mem.indexOf(u8, said.message, &revision_file.revision(moved)) != null);
+    try testing.expectEqualStrings(moved, refused.text);
+
+    // …against the text it WAS made against it commits, and the
+    // transaction's own document is what it always was.
+    var applied = try apply(gpa, fixture, &p);
+    defer applied.deinit();
+    try testing.expect(!applied.diags.hasErrors());
+    try testing.expect(!std.mem.eql(u8, applied.text, fixture));
+}
+
 test "apply: every allocation failure is OutOfMemory, cleanly, with nothing leaked" {
     // Goal: prove the errdefer discipline behind "an owned struct with
     // arena-backed deinit": at EVERY allocation index the call fails with
@@ -582,7 +700,7 @@ test "apply: every allocation failure is OutOfMemory, cleanly, with nothing leak
     var b: Plan.Builder = .init(gpa);
     errdefer b.deinit();
     const lane: locate.Site = .{ .root = 1, .path = &.{} };
-    try b.setKeyword(.{ .root = 1, .path = &.{0} }, "vel", "120");
+    try b.setKeyword(.{ .root = 1, .path = &.{.{ .index = 0 }} }, "vel", "120");
     try b.removePositional(lane, 2);
     try b.insertPositional(lane, 0, "{\"$form\":\"note\",\"at\":{\"$num\":[4,\"q\"]},\"key\":64}");
     try b.insertRoot(null, "{\"$form\":\"cue\",\"name\":\"end\",\"at\":{\"$num\":[1,\"bar\"]}}");

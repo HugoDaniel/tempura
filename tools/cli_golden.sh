@@ -176,6 +176,19 @@ run_case timeline-json 0 "timeline
 corpus/playhead-sections-cues/doc.sjon
 --json"
 
+# The relations surface of the same verb: cue ids, section end kinds and
+# the relation-positioned keys and clips, each key present only when the
+# document has something to say.
+run_case timeline-json-relations 0 "timeline
+src/cli/testdata/relations.sjon
+--json"
+
+# A placement lane names the placement, its binding and the target it
+# writes; the declared lanes' records are exactly what they always were.
+run_case timeline-json-place 0 "timeline
+src/cli/testdata/place.sjon
+--json"
+
 # A conductor named BY REFERENCE: the document carries no inline dump and
 # the resolver reads `song.mid` beside it, so the segments here are the
 # file's three (480 000 / 400 000 / 300 000 microseconds) and not plan
@@ -188,6 +201,36 @@ corpus/tempo-by-reference-conductor/doc.sjon"
 
 run_case validate-clean 0 "validate
 corpus/playhead-sections-cues/doc.sjon"
+
+# The two relation verdicts: the Tide cut rewritten with relations is
+# clean, and the cycle document is the one-error-per-node report the
+# corpus pins too.
+run_case validate-relations 0 "validate
+src/cli/testdata/relations.sjon"
+
+run_case validate-relations-cycle 1 "validate
+src/cli/testdata/relations-cycle.sjon"
+
+# Origin errors are LOAD diagnostics: origin_invalid twice, a dangling
+# name and a window that opens where it closes, each at its own form.
+run_case validate-origins-errors 1 "validate
+src/cli/testdata/origins-errors.sjon"
+
+# The Tide design input: point events inside a phrase, and one (place …)
+# convening both of the phrase's lanes on their own targets.
+run_case validate-place 0 "validate
+src/cli/testdata/place.sjon"
+
+# The same document with a second bind of the launch lane, to the scalar
+# age target: one lane may drive several different targets.
+run_case validate-place-age 0 "validate
+src/cli/testdata/place-age.sjon"
+
+# The placement diagnostics are LOAD checks: a bind naming no phrase lane
+# (bind_lane_missing), a phrase lane nothing binds (bind_lane_count) and a
+# computed lane a placement may not place (bind_lane_kind).
+run_case validate-place-errors 1 "validate
+src/cli/testdata/place-errors.sjon"
 
 run_case validate-diagnostics 1 "validate
 src/cli/testdata/bad-doc.sjon"
@@ -265,6 +308,30 @@ corpus/export-quintuplets/doc.sjon
 # tempo table and every position in seconds.
 run_case export-score-512 0 "export-score
 corpus/export-512/doc.sjon"
+
+# The Tide cut with its positions written as relations: the score is the
+# literal twin's from `(transport …)` on, cue comments aside — the golden
+# is where that claim is reviewed line by line.
+run_case export-score-relations 0 "export-score
+src/cli/testdata/relations.sjon"
+
+# The same cut with its three formula lanes written as origins: the bytes
+# are the relation document's from `(transport …)` on, because each origin
+# lowers to the expression baseline pasted.
+run_case export-score-origins 0 "export-score
+src/cli/testdata/origins.sjon"
+
+# The Tide design input: one `(place …)` convenes the phrase. The score
+# carries the idle writer before the packet trigger, and every writer is
+# a root form.
+run_case export-score-place 0 "export-score
+src/cli/testdata/place.sjon"
+
+# …and the same placement with a second bind to the scalar age target: a
+# scalar idle track, a `(trigger … :output age)`, and the header line
+# that says the score needs pacer 0.3.0.
+run_case export-score-place-age 0 "export-score
+src/cli/testdata/place-age.sjon"
 
 # …and the refusal: a document whose CONDUCTOR's file is not here has no
 # transport to export, so stdout is empty and the reason is on stderr.
@@ -373,6 +440,160 @@ run_case edit-bound-shared-refused 1 "edit
 corpus/edit-bound-it-shared/doc.sjon
 --op
 {\"op\":\"velocity\",\"sel\":{\"lanes\":[\"lead\"]},\"vel\":64}"
+
+# …and the Tide plan's headline through the verb, on the design input
+# (`corpus/edit-retime-landmark/doc.sjon` is a symlink to it): a section
+# start written as a literal moves, its `:until` stays where it was, and
+# every form written against the section follows with no text of its own
+# changed — one action. The same landmark run BACKWARDS past `close` is
+# the loader's `bounds_reversed`, at the relation that closes it.
+run_case edit-tide-cut 0 "edit
+corpus/edit-retime-landmark/doc.sjon
+--op
+{\"op\":\"retime\",\"sel\":{\"kinds\":[\"section\"],\"range\":[1107025920,1107025921]},\"to\":1199278080}"
+
+run_case edit-tide-cut-reversed 1 "edit
+corpus/edit-retime-landmark/doc.sjon
+--dry-run
+--op
+{\"op\":\"retime\",\"sel\":{\"kinds\":[\"section\"],\"range\":[1107025920,1107025921]},\"to\":553512960}"
+
+# …and `retarget` through the verb: `zoom`'s two keyframes, written on
+# `close`, onto `wide`. Only the two landmark tokens change — the offsets
+# are carried as written — and the document the verb prints is the one the
+# node test `edit-retarget.test.js` holds its wasm answer against.
+run_case edit-tide-retarget 0 "edit
+corpus/edit-retime-landmark/doc.sjon
+--op
+{\"op\":\"retarget\",\"sel\":{\"lanes\":[\"zoom\"]},\"to\":\"wide\"}"
+
+# …and the same operation on a formula lane's ORIGIN: the landmark token
+# sits inside the compound expression of `sea-time`'s `:expr`, and is
+# replaced in place — `(+ 17 …)` keeps every byte.
+run_case edit-tide-retarget-origin 0 "edit
+corpus/edit-retime-landmark/doc.sjon
+--op
+{\"op\":\"retarget\",\"sel\":{\"lanes\":[\"sea-time\"]},\"to\":\"chorus\"}"
+
+# …and the refusal: a landmark no section is named after is
+# `edit_reference_dangling`, at the token of the first relation the
+# retarget would have rewritten, and the document stands.
+run_case edit-tide-retarget-dangling 1 "edit
+corpus/edit-retime-landmark/doc.sjon
+--dry-run
+--op
+{\"op\":\"retarget\",\"sel\":{\"lanes\":[\"zoom\"]},\"to\":\"intake\"}"
+
+# …and `rename` following references through the verb: `close` onto
+# `intake` is its declaration and the four relations naming it — five
+# writes, every offset as written. The document the verb prints is, byte
+# for byte, `src/cli/testdata/tide-renamed.sjon` (the native test and the
+# node test `edit-rename.test.js` both hold the fixture to it), which the
+# reorder below reads: the second `tempura edit` needs the first one's
+# document to stand in a file.
+run_case edit-tide-rename 0 "edit
+corpus/edit-retime-landmark/doc.sjon
+--op
+{\"op\":\"rename\",\"what\":\"section\",\"from\":\"close\",\"to\":\"intake\"}"
+
+# …the refusal beside it: a section's name another section already holds
+# is `edit_name_taken`, at that section, and the document stands.
+run_case edit-tide-rename-taken 1 "edit
+corpus/edit-retime-landmark/doc.sjon
+--dry-run
+--op
+{\"op\":\"rename\",\"what\":\"section\",\"from\":\"close\",\"to\":\"chorus\"}"
+
+# …and `remove` of a landmark that relations still name:
+# `edit_reference_in_use`, with the count and the first of them.
+run_case edit-tide-remove-referenced 1 "edit
+corpus/edit-retime-landmark/doc.sjon
+--dry-run
+--op
+{\"op\":\"remove\",\"sel\":{\"kinds\":[\"section\"],\"range\":[1107025920,1107025921]}}"
+
+# …and `reorder`, over that renamed document: `intake` comes to stand
+# directly after `chorus`. Nothing else in the text changes — the order
+# of the roots is the edit — and the node test holds the wasm's answer
+# against this golden.
+run_case edit-tide-reorder 0 "edit
+src/cli/testdata/tide-renamed.sjon
+--op
+{\"op\":\"reorder\",\"what\":\"section\",\"name\":\"intake\",\"after\":\"chorus\"}"
+
+# …and the two as ONE transaction: the rename, then the reorder planned
+# over the rename's own document, reopened from its text. The verb prints
+# the transaction's document — byte for byte `edit-tide-reorder`'s, and
+# the corpus case `tide-rename-close-proposed`'s — which the node test
+# `transaction.test.js` holds tempura.wasm's transaction to.
+run_case edit-tide-transaction 0 "edit
+corpus/edit-retime-landmark/doc.sjon
+--ops
+[{\"op\":\"rename\",\"what\":\"section\",\"from\":\"close\",\"to\":\"intake\"},{\"op\":\"reorder\",\"what\":\"section\",\"name\":\"intake\",\"after\":\"chorus\"}]"
+
+# …with the revision the document must be at: it is, so the same document.
+run_case edit-tide-expect 0 "edit
+corpus/edit-retime-landmark/doc.sjon
+--ops
+[{\"op\":\"rename\",\"what\":\"section\",\"from\":\"close\",\"to\":\"intake\"},{\"op\":\"reorder\",\"what\":\"section\",\"name\":\"intake\",\"after\":\"chorus\"}]
+--expect
+355a24949144cb0e1e82b7a24b2dbbdb34dd9a266acba81c1ec36075025c10c3"
+
+# …and with another document's: `plan_stale`, both revisions named, before
+# a step is planned. The document stands.
+run_case edit-tide-expect-stale 1 "edit
+corpus/edit-retime-landmark/doc.sjon
+--ops
+[{\"op\":\"rename\",\"what\":\"section\",\"from\":\"close\",\"to\":\"intake\"},{\"op\":\"reorder\",\"what\":\"section\",\"name\":\"intake\",\"after\":\"chorus\"}]
+--expect
+0000000000000000000000000000000000000000000000000000000000000000"
+
+# A transaction is all or nothing: the second operation resolves to
+# nothing, and the rename that went before it is nowhere.
+run_case edit-tide-transaction-refused 1 "edit
+corpus/edit-retime-landmark/doc.sjon
+--ops
+[{\"op\":\"rename\",\"what\":\"section\",\"from\":\"close\",\"to\":\"intake\"},{\"op\":\"retime\",\"sel\":{\"lanes\":[\"nope\"]},\"delta\":1}]"
+
+# …and `--ops` is a JSON array of operations and nothing else: a usage
+# error, with the reason, before the document is loaded.
+run_case edit-ops-not-a-transaction 2 "edit
+corpus/edit-retime-landmark/doc.sjon
+--ops
+{\"op\":\"merge\",\"sel\":{}}"
+
+# One question at a time: `--op` and `--ops` together are two.
+run_case edit-op-with-ops 2 "edit
+corpus/edit-retime-landmark/doc.sjon
+--op
+{\"op\":\"merge\",\"sel\":{}}
+--ops
+[{\"op\":\"merge\",\"sel\":{}}]"
+
+# `--undo` of a transaction's record — `tide-transaction.record.json` is
+# what `--record` writes for `edit-tide-transaction` (`src/cli/edit.zig`'s
+# tests hold the file to what the verb writes now). The document is still
+# the one the transaction left, so the record's text comes back: the
+# proposal, byte for byte.
+run_case edit-tide-transaction-undo 0 "edit
+corpus/tide-rename-close-proposed/doc.sjon
+--undo
+src/cli/testdata/tide-transaction.record.json"
+
+# …and once the document is not — here it is the proposal, the
+# transaction's own `before` — the same record is `plan_stale`, naming both
+# revisions, and nothing is written.
+run_case edit-tide-undo-stale 1 "edit
+corpus/edit-retime-landmark/doc.sjon
+--undo
+src/cli/testdata/tide-transaction.record.json"
+
+# A record whose text does not hash to the revision it claims is corrupt:
+# a usage error, said, and nothing is written.
+run_case edit-tide-undo-corrupt 2 "edit
+corpus/tide-rename-close-proposed/doc.sjon
+--undo
+src/cli/testdata/tide-transaction-corrupt.record.json"
 
 # ---- build: the section markers plan 08 gives the .mid render --------
 

@@ -1,0 +1,12 @@
+; Two events a few grid ticks apart land on ONE pacer tick, so the
+; trigger fires once and the merge is said: event_collision, once for
+; the lane, with both sources still in the position map.
+(timeline :title "Place collision" :length 8b :end hold)
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+(phrase :name jump :length 4b
+  (lane :name launch :kind events
+    (event :at 512t)
+    (event :at 570t)))
+(place :phrase jump :at 0b :repeat 1
+  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))

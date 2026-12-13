@@ -1,0 +1,21 @@
+; The malformed shapes: a relation with one landmark and two offsets, and
+; a second one, a relation at the timeline root (a value where a form
+; belongs), and a relation inside a phrase's lane (a phrase starts at its
+; own tick 0 and is placed by a clip, so there is nothing to land on).
+; Each is relation_invalid at its own form and drops its slot.
+(timeline :length 8bar)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0q :sig [4 4])
+
+(section :name wide :at 0b :dur 64b)
+(section :name short :at (start wide) :dur 1b)
+(section :name bad :at (start wide 1b 2b) :dur 1b)
+(cue :name "anchor" :id anchor :at 1b)
+(cue :name "bad" :id bad :at (at-cue anchor 1b 2b))
+
+(start wide)
+
+(phrase :name fill :length 4b
+  (lane :name inner :kind curve
+    (keyframe :at (start wide) :value 1)))

@@ -1,0 +1,11 @@
+; The Tide rename-close document, a SYMLINK to the plan's own: the section
+; is renamed and reordered there, and every reference follows. The probes
+; are the baseline's cut-bracketing questions; the golden proves the
+; renamed document answers them identically.
+(export-score)
+(at :tick 1060899840)
+(at :tick 1107025920)
+(at :tick 1153152000)
+(at :tick 1199278080)
+(at :tick 1291530240)
+(at :tick 1406845440)

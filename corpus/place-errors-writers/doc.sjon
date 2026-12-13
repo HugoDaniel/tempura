@@ -1,0 +1,24 @@
+; The writers that fight, each at the later bind that would lose: two
+; curve binds on one target from separate placements, and an events bind
+; on a target a native notes lane already triggers. Legacy writers are
+; untouched — the native lane itself is legal, and it is the PLACEMENT's
+; bind that is refused.
+(timeline :title "Place writer errors" :length 16b :end hold)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+
+(phrase :name jump :length 8b
+  (lane :name a :kind curve (keyframe :at 0b :value 0))
+  (lane :name launch :kind events (event :at 0b)))
+
+(lane :name native :kind notes :target jumpPacket
+  (note :at 0q :dur 1q :key 36))
+
+(place :phrase jump :at 0b
+  (bind :lane a :target zoom)
+  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+
+(place :phrase jump :at 8b
+  (bind :lane a :target zoom)
+  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))

@@ -1,0 +1,12 @@
+; The Tide baseline, a SYMLINK to the plan's own document so a drift in
+; `docs/plans/tide/absolute/baseline.sjon` fails here first. The probes
+; bracket the cut at 24b: the pickup and the zoom's end at 23b, the cut,
+; one beat after it, the next cut boundary at 26b, the pullback's end at
+; 28b and the first formation change's fractional beat at 30.5b.
+(export-score)
+(at :tick 1060899840)
+(at :tick 1107025920)
+(at :tick 1153152000)
+(at :tick 1199278080)
+(at :tick 1291530240)
+(at :tick 1406845440)

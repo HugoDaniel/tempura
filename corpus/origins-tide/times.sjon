@@ -1,0 +1,10 @@
+; The Tide cut written with slice 2's origins (see `doc.sjon`). The export
+; is the literal twin's from `(transport …)` on, and the three formula
+; tracks lower to the expressions baseline wrote. The probes are the
+; landmarks the origins name and the window's two ends: 8b (the first
+; call), 16b (close opens), 24b (the accent, the cut) and 52b (the end).
+(export-score)
+(at :tick 369008640)
+(at :tick 738017280)
+(at :tick 1107025920)
+(at :tick 2398556160)

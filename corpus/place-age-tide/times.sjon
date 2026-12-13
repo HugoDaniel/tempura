@@ -1,0 +1,10 @@
+; The same Tide placement with a second bind of the launch lane to the
+; scalar age target: `(export-score)` pins the idle writer plus the
+; explicit `(trigger … :output age)`, and the probes ask the packed
+; launches, the final onset and the hold past the end.
+(export-score)
+(at :tick 1060899840)
+(at :tick 1107025920)
+(at :tick 1429908480)
+(at :tick 1798917120)
+(at :tick 2398556160)

@@ -1,0 +1,5 @@
+; Every refusal this case's document earns is in the echo ahead of the
+; one query; the export still runs, because every lane that survives has a
+; target or none at all.
+(at :tick 0)
+(export-score)

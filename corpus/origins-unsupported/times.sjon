@@ -1,0 +1,5 @@
+; A meter whose beat changes length (see `doc.sjon`). The export's report
+; carries origin_unsupported with the origin's span in the document, and
+; the score has no `(track :target f …)` because an unlowered `(since …)`
+; would make pacer refuse the whole text.
+(export-score :lines 16)

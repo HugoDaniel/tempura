@@ -1,0 +1,10 @@
+; An events lane with nothing on it: the placement still binds it, the
+; idle writer is emitted, and no trigger is (pacer refuses an empty
+; :at list) — event_schedule_empty at the bind.
+(timeline :title "Place empty" :length 8b :end hold)
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+(phrase :name jump :length 4b
+  (lane :name launch :kind events))
+(place :phrase jump :at 0b :repeat 1
+  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))

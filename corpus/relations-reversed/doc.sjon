@@ -1,0 +1,16 @@
+; A reversed section in both spellings, beside the legal shapes that must
+; raise nothing: a zero-length section, overlapping windows, a gap, and a
+; section declared inside another. `lit` closes before it opens, and
+; `rel` closes on `zero`'s start, which is before `rel` opens; both stay
+; in the document, empty, so their names remain landmarks.
+(timeline :length 8bar)
+
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0q :sig [4 4])
+
+(section :name lit :at 4b :until 1b)
+(section :name zero :at 0b :dur 0b)
+(section :name rel :at 4b :until (start zero))
+(section :name overlap :at 2b :dur 8b)
+(section :name inside :at 4b :dur 2b)
+(section :name gap :at 20b :dur 1b)

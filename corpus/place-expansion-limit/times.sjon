@@ -1,0 +1,7 @@
+; Both refusals are in the echo, each at its own form, and the echo's
+; lanes say what was NOT placed. The export still runs: the legal
+; placement survives with its trigger, and the probe sits on its second
+; onset.
+(dump)
+(export-score)
+(at :tick 553512960)

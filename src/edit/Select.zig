@@ -7,12 +7,12 @@
 //! same question give the same actions in the same order on every host.
 //!
 //! What resolves here is NATIVE content: the notes, keyframes and clips a
-//! lane carries itself, and the sections and cues of the document's own
-//! roots. A lane the selection NAMES whose content lives in an anchor's
-//! file resolves to nothing editable and hands its span back as `bound` —
-//! the caller turns that into `edit_target_bound`, which is where the
-//! span belongs. A selection over EVERY lane skips a bound one in
-//! silence: "quantise the song" is not a question about the file.
+//! lane carries itself, and the sections, cues and `(place …)` roots of
+//! the document's own. A lane the selection NAMES whose content lives in
+//! an anchor's file resolves to nothing editable and hands its span back
+//! as `bound` — the caller turns that into `edit_target_bound`, which is
+//! where the span belongs. A selection over EVERY lane skips a bound one
+//! in silence: "quantise the song" is not a question about the file.
 //!
 //! A phrase's own lanes are not reachable from here. A phrase is placed
 //! by a clip and edited as a phrase; `rename` is the one operation that
@@ -28,8 +28,11 @@ const testing = std.testing;
 
 pub const Error = error{OutOfMemory};
 
-/// What a target is. The five editable shapes of plan 07's selection.
-pub const Kind = enum { note, keyframe, clip, section, cue };
+/// What a target is. Plan 07's five editable shapes, and the `(place …)`
+/// root a placement is — APPENDED, so no kind's ordinal moves: the order
+/// below is the order `lessThan` breaks a tie by, and a kind inserted
+/// would reorder every plan that selects two shapes at one tick.
+pub const Kind = enum { note, keyframe, clip, section, cue, place };
 
 /// Which kinds a selection takes. A set rather than one kind because an
 /// editor's rubber band takes whatever it covers.
@@ -39,6 +42,7 @@ pub const Kinds = struct {
     clip: bool = false,
     section: bool = false,
     cue: bool = false,
+    place: bool = false,
 
     /// Everything a lane or a root can hold.
     pub const all: Kinds = .{
@@ -47,6 +51,7 @@ pub const Kinds = struct {
         .clip = true,
         .section = true,
         .cue = true,
+        .place = true,
     };
     /// The lane children alone — what a quantize or a nudge means.
     pub const children: Kinds = .{ .note = true, .keyframe = true, .clip = true };
@@ -62,12 +67,13 @@ pub const Kinds = struct {
             .clip => self.clip,
             .section => self.section,
             .cue => self.cue,
+            .place => self.place,
         };
     }
 
     /// Whether the set holds any kind at all.
     pub fn any(self: Kinds) bool {
-        return self.note or self.keyframe or self.clip or self.section or self.cue;
+        return self.note or self.keyframe or self.clip or self.section or self.cue or self.place;
     }
 };
 
@@ -102,11 +108,12 @@ pub const Target = struct {
     /// Which lane holds it, indexing `doc.lanes`; null for a root.
     lane: ?u32,
     /// Which item of that lane's `notes` / `keyframes` / `clips`, or of
-    /// the document's `sections` / `cues`.
+    /// the document's `sections` / `cues` / `places`.
     item: u32,
     at: i64,
     /// How long it lasts: a note's or a section's `:dur`, a clip's
-    /// window, and 0 for the two that are points.
+    /// window, a placement's expanded window (`placeWindow`), and 0 for
+    /// the two that are points.
     dur: i64,
     key: ?u7,
     /// The form's own span — the address this resolves to, once a
@@ -177,13 +184,14 @@ pub fn resolve(gpa: std.mem.Allocator, d: *const doc.Doc, sel: Select) Error!Res
 
 /// A resolved target names an item that exists: a native lane of the
 /// document and one of that lane's children, or one of the document's
-/// own sections or cues — and only a note carries a key.
+/// own sections, cues or placements — and only a note carries a key.
 fn assertInside(d: *const doc.Doc, t: Target) void {
     std.debug.assert((t.key != null) == (t.kind == .note));
     const li = t.lane orelse {
         switch (t.kind) {
             .section => std.debug.assert(t.item < d.sections.len),
             .cue => std.debug.assert(t.item < d.cues.len),
+            .place => std.debug.assert(t.item < d.places.len),
             .note, .keyframe, .clip => unreachable,
         }
         return;
@@ -195,7 +203,7 @@ fn assertInside(d: *const doc.Doc, t: Target) void {
         .note => std.debug.assert(t.item < lane.notes.len),
         .keyframe => std.debug.assert(t.item < lane.keyframes.len),
         .clip => std.debug.assert(t.item < lane.clips.len),
-        .section, .cue => unreachable,
+        .section, .cue, .place => unreachable,
     }
 }
 
@@ -249,9 +257,9 @@ fn laneTargets(
     };
 }
 
-/// The sections and cues the range and the kinds keep, appended to
-/// `list` in document order. Only reached by a selection that names no
-/// lane: a lane filter is a question about LANE CONTENT, and the two
+/// The sections, cues and placements the range and the kinds keep,
+/// appended to `list` in document order. Only reached by a selection that
+/// names no lane: a lane filter is a question about LANE CONTENT, and the
 /// root kinds answer only when there is none.
 fn rootTargets(
     arena: std.mem.Allocator,
@@ -283,6 +291,18 @@ fn rootTargets(
             .span = c.span,
         });
     };
+    if (sel.kinds.place) for (d.places, 0..) |p, i| {
+        if (!sel.covers(p.at)) continue;
+        try list.append(arena, .{
+            .kind = .place,
+            .lane = null,
+            .item = @intCast(i),
+            .at = p.at,
+            .dur = placeWindow(d, p),
+            .key = null,
+            .span = p.span,
+        });
+    };
 }
 
 /// The plan's determinism rule: lanes in document order (the roots after
@@ -297,7 +317,10 @@ fn lessThan(lane_count: usize, x: Target, y: Target) bool {
     return x.item < y.item;
 }
 
-fn wanted(names: ?[]const []const u8, name: []const u8) bool {
+/// Whether `name` is among a selection's lanes — null is every lane. Public
+/// for `retarget`, which reaches the origins of the lanes a selection
+/// NAMES (`ops_native.rewritesOf`) and so asks the same question twice.
+pub fn wanted(names: ?[]const []const u8, name: []const u8) bool {
     const list = names orelse return true;
     for (list) |n| {
         if (std.mem.eql(u8, n, name)) return true;
@@ -329,6 +352,15 @@ pub fn keyWanted(keys: ?[]const u7, key: u7) bool {
 fn clipWindow(d: *const doc.Doc, c: doc.Clip) i64 {
     const window = if (d.phraseByName(c.phrase)) |phrase| c.window(phrase) else c.length orelse 0;
     return std.math.clamp(window, 0, Grid.MAX_TICK);
+}
+
+/// A placement's expanded window: its phrase's `:length` times how many
+/// times it plays — the product `fromSjon.contentEnd` measures a document
+/// by — or 0 when the phrase is not there to measure. Pinned as a clip's
+/// window is (`clipWindow`), for the same reason.
+fn placeWindow(d: *const doc.Doc, p: doc.Place) i64 {
+    const phrase = d.phraseByName(p.phrase) orelse return 0;
+    return std.math.clamp(phrase.length *| p.plays(), 0, Grid.MAX_TICK);
 }
 
 // ---------------------------------------------------------------------------
@@ -451,4 +483,75 @@ test "Select: a clip whose repeats do not fit an i64 resolves to a window on the
     // then bounded, never wrapped.
     try testing.expectEqual(Grid.MAX_TICK, r.targets[0].dur);
     try testing.expect(r.targets[0].at +| r.targets[0].dur > r.targets[0].at);
+}
+
+test "Select: a placement is a root target, with the window its repeats expand to" {
+    const gpa = testing.allocator;
+    var fx = try test_support.Fixture.init(gpa, test_support.tied);
+    defer fx.deinit();
+    const q = Grid.TPQ;
+
+    var r = try resolve(gpa, fx.doc_(), .{ .kinds = .{ .place = true } });
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), r.targets.len);
+    const t = r.targets[0];
+    try testing.expectEqual(Kind.place, t.kind);
+    try testing.expectEqual(@as(?u32, null), t.lane);
+    try testing.expectEqual(@as(u32, 0), t.item);
+    // It opens on `(start lift)`, and lasts `:length 1bar` times
+    // `:repeat 2`.
+    try testing.expectEqual(@as(i64, 4 * q), t.at);
+    try testing.expectEqual(@as(i64, 8 * q), t.dur);
+    try testing.expectEqual(@as(?u7, null), t.key);
+    try testing.expectEqual(fx.doc_().places[0].span, t.span);
+
+    // In `all` it is a root like the sections and the cue: after every
+    // lane, by tick, and on a tie by kind — the section before the
+    // placement that opens on it, then the cue, then the last section.
+    var every = try resolve(gpa, fx.doc_(), .{});
+    defer every.deinit();
+    try testing.expectEqual(@as(usize, 9), every.targets.len);
+    const want = [_]struct { Kind, ?u32, u32 }{
+        .{ .keyframe, 0, 0 },
+        .{ .keyframe, 0, 1 },
+        .{ .keyframe, 0, 2 },
+        .{ .keyframe, 0, 3 },
+        .{ .section, null, 0 },
+        .{ .section, null, 1 },
+        .{ .place, null, 0 },
+        .{ .cue, null, 0 },
+        .{ .section, null, 2 },
+    };
+    for (want, every.targets) |w, got| {
+        try testing.expectEqual(w[0], got.kind);
+        try testing.expectEqual(w[1], got.lane);
+        try testing.expectEqual(w[2], got.item);
+    }
+
+    // …and a lane filter is about lane content, so it reaches no
+    // placement, exactly as it reaches no section.
+    var named = try resolve(gpa, fx.doc_(), .{ .lanes = &.{"glow"}, .kinds = .{ .place = true } });
+    defer named.deinit();
+    try testing.expectEqual(@as(usize, 0), named.targets.len);
+}
+
+test "Select: a placement whose phrase is not there measures to no window" {
+    // The schema refuses a `:phrase` nothing declares, so this is a
+    // document that loaded WITH that complaint — which the wasm host may
+    // still be handed, and which must not read a window out of it.
+    const gpa = testing.allocator;
+    var fx = try test_support.Fixture.initUnchecked(gpa,
+        \\(timeline :title "lost" :length 1bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(place :phrase nowhere :at 0b
+        \\  (bind :lane ghost :target ghostOut))
+        \\
+    );
+    defer fx.deinit();
+
+    var r = try resolve(gpa, fx.doc_(), .{ .kinds = .{ .place = true } });
+    defer r.deinit();
+    try testing.expectEqual(@as(usize, 1), r.targets.len);
+    try testing.expectEqual(@as(i64, 0), r.targets[0].dur);
 }

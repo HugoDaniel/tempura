@@ -18,6 +18,7 @@
 //! that synthesises argv (a test) must keep it alive just as long.
 
 const std = @import("std");
+const tempura = @import("tempura");
 const Allocator = std.mem.Allocator;
 
 /// Every row of plan 10's table.
@@ -131,6 +132,9 @@ pub const ScoreOpts = struct {
     /// `--map`: write the position map beside the score, as `<score>.map`
     /// for `-o`'s file or on stderr when the score goes to stdout.
     map: bool = false,
+    /// `--origins`: write the versioned companion beside the score, by
+    /// `--map`'s own rule, as `<score>.origins` or on stderr.
+    origins: bool = false,
     /// `--section-markers`. Read by THREE verbs and stored once: the
     /// exporter ignores it (a pacer score gets `(scene …)` forms, which
     /// is the same information in pacer's own vocabulary) and plan 08's
@@ -154,14 +158,27 @@ pub const InlineOpts = struct {
     anchor: ?[]const u8 = null,
 };
 
-/// `edit`'s row: the operation, the selection and the rehearsal.
+/// `edit`'s row: one operation, several as a transaction, or an undo —
+/// and what rides beside an edit. Exactly one of `op`, `ops` and `undo`.
 pub const EditOpts = struct {
     /// `--op '<json>'` — the spelling `edit/edit.zig`'s header documents.
     op: ?[]const u8 = null,
+    /// `--ops '<json>'` — a JSON array of operations, applied as ONE
+    /// transaction: all of them, or none.
+    ops: ?[]const u8 = null,
+    /// `--undo RECORD` — put back the document a `--record` file remembers.
+    undo: ?[]const u8 = null,
     /// `--select '<json>'` — a `"sel"` object, merged into the operation.
     select: ?[]const u8 = null,
     /// `--dry-run`: print the actions instead of the edited document.
     dry_run: bool = false,
+    /// `--expect REV` — the revision (the SHA-256 of its bytes) the
+    /// document must be at, or the edit is not planned. Lowercase, however
+    /// it was typed.
+    expect: ?[64]u8 = null,
+    /// `--record PATH` — where the committed edit's record is written, for
+    /// a later `--undo`.
+    record: ?[]const u8 = null,
 };
 
 pub const Command = struct {
@@ -303,6 +320,7 @@ const flags = [_]Flag{
     .{ .name = "--tempo-eps", .group = .score, .set = .{ .valued = setTempoEps } },
     .{ .name = "--max-keys-per-track", .group = .score, .set = .{ .valued = setMaxKeysPerTrack } },
     .{ .name = "--map", .group = .score, .set = .{ .flag = setMap } },
+    .{ .name = "--origins", .group = .score, .set = .{ .flag = setOrigins } },
     // at
     .{ .name = "--seconds", .group = .at, .set = .{ .valued = setSeconds } },
     .{ .name = "--pos", .group = .at, .set = .{ .valued = setPos } },
@@ -310,8 +328,12 @@ const flags = [_]Flag{
     .{ .name = "--anchor", .group = .anchor, .set = .{ .valued = setAnchor } },
     // edit
     .{ .name = "--op", .group = .edit, .set = .{ .valued = setOp } },
+    .{ .name = "--ops", .group = .edit, .set = .{ .valued = setOps } },
     .{ .name = "--select", .group = .edit, .set = .{ .valued = setSelect } },
     .{ .name = "--dry-run", .group = .edit, .set = .{ .flag = setDryRun } },
+    .{ .name = "--expect", .group = .edit, .set = .{ .valued = setExpect } },
+    .{ .name = "--record", .group = .edit, .set = .{ .valued = setRecord } },
+    .{ .name = "--undo", .group = .edit, .set = .{ .valued = setUndo } },
 };
 
 /// The row `name` names, or null for a flag this CLI does not have.
@@ -540,6 +562,11 @@ fn setMap(out: *Command) ?[]const u8 {
     return null;
 }
 
+fn setOrigins(out: *Command) ?[]const u8 {
+    out.score.origins = true;
+    return null;
+}
+
 /// A finite second, because the two host guards belong to the playhead
 /// and a NaN on the command line is a typo.
 fn setSeconds(arena: Allocator, out: *Command, value: []const u8) ?[]const u8 {
@@ -570,9 +597,40 @@ fn setOp(arena: Allocator, out: *Command, value: []const u8) ?[]const u8 {
     return null;
 }
 
+fn setOps(arena: Allocator, out: *Command, value: []const u8) ?[]const u8 {
+    _ = arena;
+    out.edit.ops = value;
+    return null;
+}
+
 fn setSelect(arena: Allocator, out: *Command, value: []const u8) ?[]const u8 {
     _ = arena;
     out.edit.select = value;
+    return null;
+}
+
+/// A revision, read the one way every surface reads one (the rule is the
+/// edit engine's; this is its only use in a file that stays pure).
+fn setExpect(arena: Allocator, out: *Command, value: []const u8) ?[]const u8 {
+    out.edit.expect = tempura.edit.revision.parseRevision(value) orelse return say(
+        arena,
+        "`--expect` takes a revision — the SHA-256 of the document's bytes, 64 hex digits, " ++
+            "as `--record` writes it — got `{s}`",
+        .{value},
+        "--expect takes a revision",
+    );
+    return null;
+}
+
+fn setRecord(arena: Allocator, out: *Command, value: []const u8) ?[]const u8 {
+    _ = arena;
+    out.edit.record = value;
+    return null;
+}
+
+fn setUndo(arena: Allocator, out: *Command, value: []const u8) ?[]const u8 {
+    _ = arena;
+    out.edit.undo = value;
     return null;
 }
 
@@ -593,11 +651,25 @@ fn missingAsk(cmd: *const Command) ?[]const u8 {
             "`--seconds` and `--pos` are two questions; ask one"
         else
             null,
-        .edit => if (cmd.edit.op == null)
-            "edit needs an operation: `--op '<json>'` " ++
-                "(the spelling is in `edit/edit.zig`'s header)"
-        else
-            null,
+        .edit => blk: {
+            const e = &cmd.edit;
+            const asks = @as(u8, @intFromBool(e.op != null)) +
+                @as(u8, @intFromBool(e.ops != null)) + @as(u8, @intFromBool(e.undo != null));
+            if (asks > 1) break :blk "`--op`, `--ops` and `--undo` are three questions; ask one";
+            // `--select` and `--dry-run` are the one operation's; `--expect`
+            // and `--record` are an edit's and not an undo's. None is
+            // dropped silently.
+            if (e.op == null and (e.select != null or e.dry_run))
+                break :blk "`--select` and `--dry-run` belong to `--op`";
+            if (e.undo != null and (e.expect != null or e.record != null))
+                break :blk "`--expect` and `--record` belong to an edit; " ++
+                    "`--undo` takes a record alone";
+            break :blk if (asks == 0)
+                "edit needs an edit: `--op '<json>'` (the spelling is in `edit/edit.zig`'s " ++
+                    "header), a transaction `--ops '<json array>'`, or an undo `--undo RECORD`"
+            else
+                null;
+        },
         else => null,
     };
 }
@@ -874,7 +946,7 @@ test "parse: every verb of plan 10's table answers to its own name" {
     );
 }
 
-test "parse: export-score's seven switches" {
+test "parse: export-score's eight switches" {
     var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -882,7 +954,7 @@ test "parse: export-score's seven switches" {
         "tempura",    "export-score",      "d.sjon", "--velocity",
         "--ease",     "linear",            "--eps",  "0.01",
         "--no-hints", "--tempo-eps",       "0.5",    "--max-keys-per-track",
-        "128",        "--section-markers",
+        "128",        "--section-markers", "--map",  "--origins",
     });
     try t.expectEqual(ScoreOpts{
         .velocity = true,
@@ -892,6 +964,8 @@ test "parse: export-score's seven switches" {
         .tempo_eps = 0.5,
         .max_keys_per_track = 128,
         .section_markers = true,
+        .map = true,
+        .origins = true,
     }, cmd.score);
     // `--ease` is the one whose value is closed, and `--eps` the one
     // whose value is a magnitude.
@@ -957,6 +1031,73 @@ test "parse: at takes exactly one question, and edit needs its operation" {
             "--op",
         ) != null,
     );
+}
+
+test "parse: edit takes one of --op, --ops and --undo, and --expect a revision" {
+    var arena_state: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const ops = "[{\"op\":\"rename\"}]";
+    const record = "tide.record.json";
+    const rev = "355a24949144cb0e1e82b7a24b2dbbdb34dd9a266acba81c1ec36075025c10c3";
+    const transaction = try parseOk(arena, &.{ "tempura", "edit", "d.sjon", "--ops", ops });
+    try t.expectEqualStrings(ops, transaction.edit.ops.?);
+    try t.expectEqual(@as(?[]const u8, null), transaction.edit.op);
+    try t.expectEqual(@as(?[]const u8, null), transaction.edit.undo);
+
+    // `--expect` rides on either spelling, and reads either case of letter.
+    const expected = try parseOk(
+        arena,
+        &.{ "tempura", "edit", "d.sjon", "--ops", ops, "--expect", rev },
+    );
+    try t.expectEqualStrings(rev, &expected.edit.expect.?);
+    const upper = try parseOk(arena, &.{
+        "tempura", "edit", "d.sjon",                               "--op",
+        "{}",     "--expect=355A24949144CB0E1E82B7A24B2DBBDB34DD9A266ACBA81C1EC36075025C10C3",
+    });
+    try t.expectEqualStrings(rev, &upper.edit.expect.?);
+    const undo = try parseOk(arena, &.{ "tempura", "edit", "d.sjon", "--undo", record });
+    try t.expectEqualStrings(record, undo.edit.undo.?);
+    const written = try parseOk(arena, &.{
+        "tempura", "edit", "d.sjon", "--ops", ops, "--record", record, "--expect", rev,
+    });
+    try t.expectEqualStrings(record, written.edit.record.?);
+
+    // …and the contradictions are usage, each naming what it is about.
+    for ([_][]const [:0]const u8{
+        &.{ "tempura", "edit", "d.sjon", "--op", "{}", "--ops", ops },
+        &.{ "tempura", "edit", "d.sjon", "--op", "{}", "--undo", record },
+        &.{ "tempura", "edit", "d.sjon", "--ops", ops, "--undo", record },
+    }) |argv| {
+        try t.expect(std.mem.indexOf(u8, try usageMessage(arena, argv), "three questions") != null);
+    }
+    const nothing = try usageMessage(arena, &.{ "tempura", "edit", "d.sjon" });
+    try t.expect(std.mem.indexOf(u8, nothing, "needs an edit") != null);
+    const with_select = try usageMessage(
+        arena,
+        &.{ "tempura", "edit", "d.sjon", "--ops", ops, "--select", "{}" },
+    );
+    try t.expect(std.mem.indexOf(u8, with_select, "belong to `--op`") != null);
+    const rehearsed = try usageMessage(
+        arena,
+        &.{ "tempura", "edit", "d.sjon", "--ops", ops, "--dry-run" },
+    );
+    try t.expect(std.mem.indexOf(u8, rehearsed, "belong to `--op`") != null);
+    for ([_][]const [:0]const u8{
+        &.{ "tempura", "edit", "d.sjon", "--undo", record, "--expect", rev },
+        &.{ "tempura", "edit", "d.sjon", "--undo", record, "--record", "x" },
+    }) |argv| {
+        const said = try usageMessage(arena, argv);
+        try t.expect(std.mem.indexOf(u8, said, "belong to an edit") != null);
+    }
+    for ([_][:0]const u8{ "", "355a…", "355a", "neither hex nor sixty-four characters" }) |bad| {
+        const argv = &.{ "tempura", "edit", "d.sjon", "--op", "{}", "--expect", bad };
+        _ = usageMessage(arena, argv) catch |e| {
+            std.debug.print("expected a usage error for --expect {s}\n", .{bad});
+            return e;
+        };
+    }
 }
 
 test "parse: export is build --no-residue, and refuses the contradiction" {

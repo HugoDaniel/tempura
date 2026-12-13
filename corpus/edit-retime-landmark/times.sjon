@@ -1,0 +1,14 @@
+; The Tide plan's headline edit: the chorus start from 24b to 26b, on the
+; design input itself — a SYMLINK to `docs/plans/tide/proposed.sjon`, so a
+; drift in that document fails here first. The section's `:at` is a literal
+; and takes the printer's spelling of the new tick; `:until 52b` is a FIXED
+; endpoint and does not move; `close :until (start chorus)`, the camera,
+; the formation changes, the launch triggers and the return curves are all
+; written against the chorus and follow it with NO text of their own
+; changed. One action, and every other byte of the document stands.
+(plan retime :args (a :sel (s :kinds [section] :range [1107025920 1107025921]) :to 1199278080))
+
+; …and the same landmark moved so that `close` (at 16b, closed by
+; `(start chorus)`) would close before it opens: the loader's
+; `bounds_reversed`, said at that relation, and nothing planned.
+(plan retime :args (a :sel (s :kinds [section] :range [1107025920 1107025921]) :to 553512960))

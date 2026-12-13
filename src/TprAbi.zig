@@ -18,8 +18,11 @@
 //!
 //!     stage:    which producer's list the record came from —
 //!               0 = the document load, 1 = the derivation, 2 = the
-//!               verb that was called (a plan, an apply, an export, a
-//!               build, or a zone that could not hold an answer).
+//!               verb that was called (a plan, an apply, a transaction,
+//!               an undo, an export, a build, or a zone that could not
+//!               hold an answer). A transaction's blob says which step
+//!               stopped it, then that step's own records; a refused
+//!               undo's is one `plan_stale`.
 //!               pacer's `source` byte in the same slot; there it names
 //!               the layer, here the stage, because tempura folds SJON's
 //!               own diagnostics into `sjon_diagnostic` and one enum
@@ -85,6 +88,77 @@
 //!       computed here so a host never walks an onset list to draw a
 //!       lane's extent.
 //!
+//!     'TCID' cue ids — [count u32] then count × { id_len u16, rsv u16,
+//!       id bytes }, index-parallel to 'TCUE'. `id_len 0` is a cue with
+//!       no `:id`. Present iff at least one cue carries one, and then
+//!       its count IS the cue count, so a decoder attaches an id by
+//!       index. An id is a name and rides through `wireName` like one.
+//!
+//!     'TEND' how each section closes — [count u32] then count ×
+//!       { kind u8, rsv u8×3, rsv u32 } (8 bytes), index-parallel to
+//!       'TSEC'. kind: 0 = by `:dur` (or the `:length` default), 1 = by a
+//!       literal `:until`, 2 = by a relational `:until` (whose record
+//!       also rides 'TREL'). Present iff at least one section is not 0.
+//!
+//!     'TREL' the relations that resolved — [count u32][rsv u32] then
+//!       count × 64 bytes:
+//!
+//!         tick            i64   where the relation landed
+//!         owner           u8    0 section start, 1 section end,
+//!                               2 cue position, 3 note, 4 keyframe,
+//!                               5 clip, 6 placement, 7 origin from,
+//!                               8 origin until
+//!         edge            u8    `Relations.Edge`'s ordinal: 0 start,
+//!                               1 end, 2 at-cue
+//!         landmark        u8    what it names: 0 section, 1 cue
+//!         scope           u8    0 timeline, 1 phrase
+//!         unit            u8    `Pos.Unit`'s ordinal, 0xff when no
+//!                               offset was written
+//!         rsv             u8×3
+//!         offset          f64   the offset's value; 0 when none
+//!         owner_index     u32   landmarks: the section's / cue's index
+//!                               in document order; content: the lane's
+//!                               index in `Derived.lanes` (inside its
+//!                               phrase when scope is 1); an origin: its
+//!                               lane's index; a placement: its index in
+//!                               `Doc.places`
+//!         item_index      u32   content only: the item's index among its
+//!                               own kind on that lane, the origin's index
+//!                               in its lane's `origins`, or 0xffffffff
+//!                               for a landmark or a placement
+//!         phrase_index    u32   scope 1 only: the phrase's index in
+//!                               `Doc.phrases`; 0xffffffff otherwise
+//!         landmark_index  u32   the named section's / cue's index in
+//!                               document order
+//!         rel_start, rel_end            u32×2   the relation form
+//!         target_start, target_end      u32×2   the landmark's token
+//!         offset_start, offset_end      u32×2   the offset token; both 0
+//!                                               when none was written
+//!
+//!       Records are in DOCUMENT order: every section (its start
+//!       relation if any, then its end relation if any), every cue (its
+//!       `:at` relation if any), then every `Derived.relations.content`
+//!       slot — lane content, phrase content, then every placement's
+//!       `:at`, then every formula lane origin's `from` and `until`.
+//!       Only an edge WRITTEN as a relation has a record.
+//!
+//!     'TPLC' the placement lanes — [count u32][rsv u32] then, per
+//!       placement lane in 'TLAN' order, a record:
+//!
+//!         place        u32   the `(place …)`'s index in `Doc.places`
+//!         bind         u32   the `(bind …)`'s index in that placement
+//!         output       u8    0 none, 1 packet, 2 age
+//!         rsv          u8×3
+//!         target_len   u16
+//!         rsv          u16
+//!         target       target_len bytes
+//!
+//!       `Derived.lanes` lists the placement lanes after the declared
+//!       ones, so a decoder attaches the records to the last `count`
+//!       'TLAN' entries. Present iff the derivation has one, so a
+//!       document without a `(place …)` encodes to exactly the bytes it
+//!       always did.
+//!
 //! A name's length is a `u16`, and nothing upstream bounds a name to it:
 //! a `(cue :name "…")` is a string in a document the doc zone holds a
 //! megabyte of, and a `.mid` marker is as long as its file says. So a
@@ -140,6 +214,55 @@
 //! writes this blob; `tpr_exportScore` writes the text it maps, and the
 //! same flags export both, so the spans index that exact text.
 //!
+//! ## `'TPOR'`, the origins companion out
+//!
+//! `Result.origins`: the versioned companion to `'TPMP'`, one write per
+//! mapped position that has a labelled span, and every origin a formula
+//! lane declared. Layout:
+//!
+//!     [magic u32]['TPOR'][version u32 = 1]
+//!     [write_count u32][origin_count u32]
+//!     write_count × { [entry u32][contrib_count u32],
+//!                     contrib_count × {
+//!         span_start u32, span_end u32,
+//!         role u8, edge u8, rsv u16,
+//!         place u32, bind u32, child u32, repeat u32 } }
+//!     origin_count × {
+//!         lane u32, kind u8, outside u8, has_until u8, rsv u8,
+//!         from_tick i64, from_edge u8, rsv u8×7,
+//!         from_form, from_target, from_offset, from_declaration
+//!             (u32×2 each),
+//!         until_tick i64, until_edge u8, rsv u8×7,
+//!         until_form, until_target, until_offset, until_declaration
+//!             (u32×2 each) }
+//!
+//!     entry:  indexes `'TPMP'`'s records, so a host that walks the map
+//!             looks its write up by entry. A write is present exactly
+//!             when some contribution is labelled; role `none` labels a
+//!             span only beside one (an events idle key), so an entry
+//!             with nothing to add — the transport's points, a
+//!             pass-through root — has no companion record.
+//!     role:   `export/score.zig`'s `Role` ordinal, APPEND-ONLY.
+//!     edge:   `Relations.Edge`'s ordinal; 0xff when the contribution is
+//!             not one of the four relation roles.
+//!     place/bind/child/repeat: 0xffffffff is absent. `place` is the
+//!             `(place …)`'s index for a placement and a legacy clip's
+//!             index on its lane for a clip's content; `bind` is set only
+//!             for a placement — but a placement's OWN form (role
+//!             `placement`) carries `place` and no `bind`, exactly as a
+//!             clip's content does. The two roles that name a placement
+//!             are what tell them apart; an absent `bind` alone does not.
+//!     kind/outside: `Doc.Origin.Kind` / `Doc.Origin.Outside` ordinals.
+//!             `outside` is a `progress` origin's rule; a `since` has no
+//!             window, and its byte is 0 and says nothing.
+//!     has_until: 1 for a `progress` origin; the until_* fields are zero
+//!             otherwise.
+//!
+//! Spans are document byte offsets, like `'TPMP'`'s doc spans.
+//! `tpr_exportScoreOrigins` writes this blob into the map zone right
+//! after the map it companions, with the same flags. `'TPMP'` never
+//! reads it: the map's bytes are what they always were.
+//!
 //! ## Release policy
 //!
 //! Every surface here is append-only from E3, together with the `tpr_*`
@@ -192,6 +315,9 @@ pub const PLAYHEAD_VERSION: u32 = 1;
 /// `"TPMP"` read LE.
 pub const MAP_MAGIC: u32 = fourcc("TPMP");
 pub const MAP_VERSION: u32 = 1;
+/// `"TPOR"` read LE.
+pub const ORIGINS_MAGIC: u32 = fourcc("TPOR");
+pub const ORIGINS_VERSION: u32 = 1;
 
 pub const DIAGS_HEADER_LEN: usize = 12;
 /// Fixed bytes per diagnostic record, before its message.
@@ -218,6 +344,45 @@ pub const CUE_REC_LEN: usize = 12;
 pub const LANES_SECTION_ID: u32 = fourcc("TLAN");
 /// Fixed bytes per lane record, before its name.
 pub const LANE_REC_LEN: usize = 32;
+pub const CUE_IDS_SECTION_ID: u32 = fourcc("TCID");
+/// The `'TCID'` record's fixed part, before the id: `id_len` + `rsv`.
+pub const CUE_ID_REC_LEN: usize = 4;
+pub const SECTION_ENDS_SECTION_ID: u32 = fourcc("TEND");
+/// `{ kind u8, rsv u8×3, rsv u32 }`.
+pub const SECTION_END_REC_LEN: usize = 8;
+pub const RELATIONS_SECTION_ID: u32 = fourcc("TREL");
+/// One relation record: every field the header lists.
+pub const RELATION_REC_LEN: usize = 64;
+/// The `'TREL'` payload's own prefix: count + reserved.
+pub const RELATIONS_PAYLOAD_PREFIX_LEN: usize = 8;
+pub const PLACEMENTS_SECTION_ID: u32 = fourcc("TPLC");
+/// One placement lane record, before its target: place, bind, output,
+/// reserved, target_len, reserved.
+pub const PLACEMENT_REC_LEN: usize = 16;
+/// The `'TPLC'` payload's own prefix: count + reserved.
+pub const PLACEMENTS_PAYLOAD_PREFIX_LEN: usize = 8;
+
+/// `'TREL'` `owner` — what a relation positions.
+pub const RelOwner = enum(u8) {
+    section_start = 0,
+    section_end = 1,
+    cue = 2,
+    note = 3,
+    keyframe = 4,
+    clip = 5,
+    /// APPENDED: a placement's `:at`.
+    placement = 6,
+    /// APPENDED: a formula lane origin's `from` / `until` relation. Both
+    /// belong to a lane and name the origin's index.
+    origin_from = 7,
+    origin_until = 8,
+};
+
+/// `'TREL'` `landmark` — what a relation names.
+pub const RelLandmark = enum(u8) { section = 0, cue = 1 };
+
+/// `'TREL'` `scope` — where the positioned thing lives.
+pub const RelScope = enum(u8) { timeline = 0, phrase = 1 };
 
 /// The whole `'TPPH'` record, before its section-id tail.
 pub const PLAYHEAD_LEN: usize = 80;
@@ -228,6 +393,14 @@ pub const MAP_HEADER_LEN: usize = 12;
 pub const MAP_RECORD_LEN: usize = 12;
 /// One document span: `start`, `end`.
 pub const MAP_SPAN_LEN: usize = 8;
+
+/// magic + version (8) + write_count + origin_count.
+pub const ORIGINS_HEADER_LEN: usize = 16;
+/// One contribution: its span (8), role and edge (2), reserved (2), and
+/// the four optional ordinals (16).
+pub const ORIGIN_CONTRIBUTION_LEN: usize = 28;
+/// One origin record: fixed, with the until fields zero when absent.
+pub const ORIGIN_RECORD_LEN: usize = 104;
 
 /// Which producer's list a `'TPDG'` record came from: the document's
 /// load, its derivation, or the verb a host called (a plan, an apply, an
@@ -344,7 +517,81 @@ pub fn timelineEncodedLen(d: *const Derived) usize {
         len += SECTION_HEADER_LEN + 4;
         for (d.lanes) |l| len += LANE_REC_LEN + wireName(l.name).len;
     }
+    if (anyCueId(&d.relations)) {
+        len += SECTION_HEADER_LEN + 4;
+        for (d.relations.cues) |c| len += CUE_ID_REC_LEN + wireName(c.id orelse "").len;
+    }
+    if (anyUntilEnd(&d.relations)) {
+        len += SECTION_HEADER_LEN + 4;
+        len += d.relations.sections.len * SECTION_END_REC_LEN;
+    }
+    const count = relationCount(&d.relations);
+    if (count > 0) {
+        len += SECTION_HEADER_LEN + RELATIONS_PAYLOAD_PREFIX_LEN + count * RELATION_REC_LEN;
+    }
+    const placed = placementLaneCount(d);
+    if (placed > 0) {
+        len += SECTION_HEADER_LEN + PLACEMENTS_PAYLOAD_PREFIX_LEN;
+        for (d.lanes) |lane| {
+            if (std.meta.activeTag(lane.owner) != .placed) continue;
+            len += PLACEMENT_REC_LEN + wireName(lane.target).len;
+        }
+    }
     return len;
+}
+
+/// How many of `d.lanes` are placement lanes — the tail of 'TLAN' and
+/// the count 'TPLC' carries.
+fn placementLaneCount(d: *const Derived) usize {
+    return placementLaneCountFrom(d.lanes);
+}
+
+/// The output byte `'TPLC'` spells: 0 none, 1 packet, 2 age.
+fn placementOutput(output: ?Doc.EventOutput) u8 {
+    const o = output orelse return 0;
+    return switch (o) {
+        .packet => 1,
+        .age => 2,
+    };
+}
+
+/// Whether any cue carries an `:id` — `'TCID'` rides iff one does.
+fn anyCueId(table: *const time.derive.RelationTable) bool {
+    for (table.cues) |c| {
+        if (c.id != null) return true;
+    }
+    return false;
+}
+
+/// Whether any section closes by `:until` in either spelling — `'TEND'`
+/// rides iff one does.
+fn anyUntilEnd(table: *const time.derive.RelationTable) bool {
+    for (table.sections) |s| {
+        if (s.end.rel != null or s.end.until != null) return true;
+    }
+    return false;
+}
+
+/// How a section closes, as `'TEND'` spells it: 0 `:dur` (or the default
+/// length), 1 a literal `:until`, 2 a relational `:until`.
+fn sectionEndKind(s: time.derive.SectionLandmark) u8 {
+    if (s.end.rel != null) return 2;
+    if (s.end.until != null) return 1;
+    return 0;
+}
+
+/// Every relation the table carries — section starts and ends, cues,
+/// then content slots — in the order `'TREL'` writes them.
+fn relationCount(table: *const time.derive.RelationTable) usize {
+    var count: usize = table.content.len;
+    for (table.sections) |s| {
+        if (s.start.rel != null) count += 1;
+        if (s.end.rel != null) count += 1;
+    }
+    for (table.cues) |c| {
+        if (c.at.rel != null) count += 1;
+    }
+    return count;
 }
 
 /// The most bytes a record's `u16` name length can say.
@@ -394,6 +641,10 @@ pub fn encodeTimeline(d: *const Derived, dest: []u8) Error![]u8 {
     if (d.sections.len > 0) pos = writeSections(dest, pos, d.sections);
     if (d.cues.len > 0) pos = writeCues(dest, pos, d.cues);
     if (d.lanes.len > 0) pos = writeLanes(dest, pos, d.lanes);
+    if (anyCueId(&d.relations)) pos = writeCueIds(dest, pos, d.relations.cues);
+    if (anyUntilEnd(&d.relations)) pos = writeSectionEnds(dest, pos, d.relations.sections);
+    if (relationCount(&d.relations) > 0) pos = writeRelations(dest, pos, &d.relations);
+    if (placementLaneCount(d) > 0) pos = writePlacements(dest, pos, d.lanes);
 
     std.debug.assert(pos == timelineEncodedLen(d));
     return dest[0..pos];
@@ -503,6 +754,252 @@ fn writeLanes(dest: []u8, at: usize, lanes: []const time.derive.LaneIndex) usize
     return closeSection(dest, at, body);
 }
 
+/// `'TCID'` at `at`: count × { id_len u16, rsv u16, id bytes },
+/// index-parallel to `'TCUE'`, with `id_len 0` for a cue that has none.
+/// Returns the offset after the section.
+fn writeCueIds(dest: []u8, at: usize, cues: []const time.derive.CueLandmark) usize {
+    var body = openSection(dest, at, CUE_IDS_SECTION_ID, cues.len);
+    for (cues) |c| body += writeName(dest, body, c.id orelse "");
+    return closeSection(dest, at, body);
+}
+
+/// `'TEND'` at `at`: count × { kind u8, rsv u8×3, rsv u32 },
+/// index-parallel to `'TSEC'`. Returns the offset after the section.
+fn writeSectionEnds(dest: []u8, at: usize, sections: []const time.derive.SectionLandmark) usize {
+    var body = openSection(dest, at, SECTION_ENDS_SECTION_ID, sections.len);
+    for (sections) |s| {
+        @memset(dest[body..][0..SECTION_END_REC_LEN], 0);
+        dest[body] = sectionEndKind(s);
+        body += SECTION_END_REC_LEN;
+    }
+    return closeSection(dest, at, body);
+}
+
+/// `'TREL'` at `at`: count records in document order — every section's
+/// start relation then its end relation, every cue's `:at` relation,
+/// then every content slot. Returns the offset after the section.
+fn writeRelations(dest: []u8, at: usize, table: *const time.derive.RelationTable) usize {
+    const count = relationCount(table);
+    std.debug.assert(count > 0);
+    var body = at + SECTION_HEADER_LEN;
+    std.mem.writeInt(u32, dest[at..][0..4], RELATIONS_SECTION_ID, .little);
+    std.mem.writeInt(u32, dest[at + 4 ..][0..4], @intCast(
+        RELATIONS_PAYLOAD_PREFIX_LEN + count * RELATION_REC_LEN,
+    ), .little);
+    std.mem.writeInt(u32, dest[body..][0..4], @intCast(count), .little);
+    std.mem.writeInt(u32, dest[body + 4 ..][0..4], 0, .little);
+    body += RELATIONS_PAYLOAD_PREFIX_LEN;
+
+    body = writeSectionRelations(dest, body, table);
+    body = writeCueRelations(dest, body, table);
+    body = writeContentRelations(dest, body, table);
+
+    const expected = at + SECTION_HEADER_LEN + RELATIONS_PAYLOAD_PREFIX_LEN;
+    std.debug.assert(body == expected + count * RELATION_REC_LEN);
+    return closeSection(dest, at, body);
+}
+
+/// `'TPLC'` at `at`: count × { place u32, bind u32, output u8,
+/// rsv u8×3, target_len u16, rsv u16, target bytes }, per placement lane
+/// in 'TLAN' order. Returns the offset after the section.
+fn writePlacements(dest: []u8, at: usize, lanes: []const time.derive.LaneIndex) usize {
+    const count = placementLaneCountFrom(lanes);
+    std.debug.assert(count > 0);
+    var body = at + SECTION_HEADER_LEN;
+    var payload = PLACEMENTS_PAYLOAD_PREFIX_LEN + count * PLACEMENT_REC_LEN;
+    for (lanes) |lane| {
+        if (std.meta.activeTag(lane.owner) != .placed) continue;
+        payload += wireName(lane.target).len;
+    }
+    std.mem.writeInt(u32, dest[at..][0..4], PLACEMENTS_SECTION_ID, .little);
+    std.mem.writeInt(u32, dest[at + 4 ..][0..4], @intCast(payload), .little);
+    std.mem.writeInt(u32, dest[body..][0..4], @intCast(count), .little);
+    std.mem.writeInt(u32, dest[body + 4 ..][0..4], 0, .little);
+    body += PLACEMENTS_PAYLOAD_PREFIX_LEN;
+    for (lanes) |lane| {
+        if (std.meta.activeTag(lane.owner) != .placed) continue;
+        const target = wireName(lane.target);
+        std.mem.writeInt(u32, dest[body..][0..4], lane.owner.placed.place, .little);
+        std.mem.writeInt(u32, dest[body + 4 ..][0..4], lane.owner.placed.bind, .little);
+        dest[body + 8] = placementOutput(lane.output);
+        @memset(dest[body + 9 ..][0..3], 0);
+        std.mem.writeInt(u16, dest[body + 12 ..][0..2], @intCast(target.len), .little);
+        std.mem.writeInt(u16, dest[body + 14 ..][0..2], 0, .little);
+        @memcpy(dest[body + PLACEMENT_REC_LEN ..][0..target.len], target);
+        body += PLACEMENT_REC_LEN + target.len;
+    }
+    return body;
+}
+
+/// `placementLaneCount` over a lane slice, for the writer that has no
+/// `Derived`.
+fn placementLaneCountFrom(lanes: []const time.derive.LaneIndex) usize {
+    var n: usize = 0;
+    for (lanes) |lane| {
+        if (std.meta.activeTag(lane.owner) == .placed) n += 1;
+    }
+    return n;
+}
+
+/// Every section's start relation then its end relation, at `at`;
+/// returns the offset after the last record.
+fn writeSectionRelations(dest: []u8, at: usize, table: *const time.derive.RelationTable) usize {
+    var body = at;
+    for (table.sections, 0..) |s, i| {
+        if (s.start.rel) |r| {
+            body = writeRelationRecord(dest, body, table, .{
+                .tick = s.start.tick,
+                .owner = .section_start,
+                .rel = r,
+                .owner_index = @intCast(i),
+                .item_index = std.math.maxInt(u32),
+                .phrase_index = std.math.maxInt(u32),
+                .scope = .timeline,
+            });
+        }
+        if (s.end.rel) |r| {
+            body = writeRelationRecord(dest, body, table, .{
+                .tick = s.end.tick,
+                .owner = .section_end,
+                .rel = r,
+                .owner_index = @intCast(i),
+                .item_index = std.math.maxInt(u32),
+                .phrase_index = std.math.maxInt(u32),
+                .scope = .timeline,
+            });
+        }
+    }
+    return body;
+}
+
+/// Every cue's `:at` relation, at `at`; returns the offset after the last
+/// record.
+fn writeCueRelations(dest: []u8, at: usize, table: *const time.derive.RelationTable) usize {
+    var body = at;
+    for (table.cues, 0..) |c, i| {
+        if (c.at.rel) |r| {
+            body = writeRelationRecord(dest, body, table, .{
+                .tick = c.at.tick,
+                .owner = .cue,
+                .rel = r,
+                .owner_index = @intCast(i),
+                .item_index = std.math.maxInt(u32),
+                .phrase_index = std.math.maxInt(u32),
+                .scope = .timeline,
+            });
+        }
+    }
+    return body;
+}
+
+/// Every content slot a relation placed, at `at`, in
+/// `Derived.relations.content`'s order; returns the offset after the last
+/// record.
+fn writeContentRelations(dest: []u8, at: usize, table: *const time.derive.RelationTable) usize {
+    var body = at;
+    for (table.content) |slot| {
+        body = writeRelationRecord(dest, body, table, .{
+            .tick = slot.tick,
+            .owner = switch (slot.kind) {
+                .note => .note,
+                .keyframe => .keyframe,
+                .clip => .clip,
+                .place => .placement,
+                .origin_from => .origin_from,
+                .origin_until => .origin_until,
+            },
+            .rel = slot.rel,
+            .owner_index = switch (slot.owner) {
+                .lane => |lane| @intCast(lane),
+                .phrase => |p| @intCast(p.lane),
+                .place => |place| @intCast(place),
+            },
+            .item_index = switch (slot.kind) {
+                .place => std.math.maxInt(u32),
+                else => @intCast(slot.index),
+            },
+            .phrase_index = switch (slot.owner) {
+                .lane, .place => std.math.maxInt(u32),
+                .phrase => |p| @intCast(p.phrase),
+            },
+            .scope = switch (slot.owner) {
+                .lane, .place => .timeline,
+                .phrase => .phrase,
+            },
+        });
+    }
+    return body;
+}
+
+/// One `'TREL'` record: the fields a relation landed, at `at`; returns
+/// the offset after it. A relation the table cannot name — a value built
+/// by hand, never a loaded document — writes `0xffffffff` as its
+/// landmark index rather than a wrong one.
+fn writeRelationRecord(
+    dest: []u8,
+    at: usize,
+    table: *const time.derive.RelationTable,
+    rec: struct {
+        tick: i64,
+        owner: RelOwner,
+        rel: time.Relations.Relation,
+        owner_index: u32,
+        item_index: u32,
+        phrase_index: u32,
+        scope: RelScope,
+    },
+) usize {
+    const rel = rec.rel;
+    const landmark: RelLandmark = if (rel.edge.namesCue()) .cue else .section;
+    const landmark_index = switch (landmark) {
+        .cue => cueIndex(table, rel.target),
+        .section => sectionIndex(table, rel.target),
+    };
+    const off = rel.offset;
+    std.mem.writeInt(i64, dest[at..][0..8], rec.tick, .little);
+    dest[at + 8] = @intFromEnum(rec.owner);
+    dest[at + 9] = @intFromEnum(rel.edge);
+    dest[at + 10] = @intFromEnum(landmark);
+    dest[at + 11] = @intFromEnum(rec.scope);
+    dest[at + 12] = if (off) |lit| @intFromEnum(lit.unit) else 0xff;
+    @memset(dest[at + 13 ..][0..3], 0);
+    writeF64(dest[at + 16 ..][0..8], if (off) |lit| lit.value else 0);
+    std.mem.writeInt(u32, dest[at + 24 ..][0..4], rec.owner_index, .little);
+    std.mem.writeInt(u32, dest[at + 28 ..][0..4], rec.item_index, .little);
+    std.mem.writeInt(u32, dest[at + 32 ..][0..4], rec.phrase_index, .little);
+    std.mem.writeInt(u32, dest[at + 36 ..][0..4], landmark_index, .little);
+    writeSpan(dest, at + 40, rel.span);
+    writeSpan(dest, at + 48, rel.target_span);
+    writeSpan(dest, at + 56, rel.offset_span);
+    return at + RELATION_REC_LEN;
+}
+
+/// The first section declared under `name`, as the index a host reads;
+/// `0xffffffff` when no form declares it (the table's own rule).
+fn sectionIndex(table: *const time.derive.RelationTable, name: []const u8) u32 {
+    for (table.sections, 0..) |s, i| {
+        if (std.mem.eql(u8, s.name, name)) return @intCast(i);
+    }
+    return std.math.maxInt(u32);
+}
+
+/// The first cue declared under `id`, as the index a host reads;
+/// `0xffffffff` when no form declares it.
+fn cueIndex(table: *const time.derive.RelationTable, id: []const u8) u32 {
+    for (table.cues, 0..) |c, i| {
+        const declared = c.id orelse continue;
+        if (std.mem.eql(u8, declared, id)) return @intCast(i);
+    }
+    return std.math.maxInt(u32);
+}
+
+/// `[start u32][end u32]` at `at` — a span as the wire carries it.
+fn writeSpan(dest: []u8, at: usize, span: Diag.Span) void {
+    std.mem.writeInt(u32, dest[at..][0..4], span.start, .little);
+    std.mem.writeInt(u32, dest[at + 4 ..][0..4], span.end, .little);
+}
+
+
 /// Write a section's frame header and its `[count u32]` at `at`, and
 /// hand back the offset its first record starts at. `payload_len` is
 /// filled in by `closeSection`, which is what lets a variable-width
@@ -578,6 +1075,88 @@ pub fn encodeMap(map: []const exporter.MapEntry, dest: []u8) Error![]u8 {
 }
 
 // ---------------------------------------------------------------------------
+// 'TPOR', the origins companion out
+// ---------------------------------------------------------------------------
+
+/// Exact encoded size of `origins`: the header, each write's fixed part
+/// and contributions, and every fixed origin record. The sum the encoder's
+/// bounds check reads too, so the format is stated once.
+pub fn originsEncodedLen(origins: *const exporter.Origins) usize {
+    var len: usize = ORIGINS_HEADER_LEN;
+    for (origins.writes) |w| len += 8 + w.contributions.len * ORIGIN_CONTRIBUTION_LEN;
+    len += origins.origins.len * ORIGIN_RECORD_LEN;
+    return len;
+}
+
+/// Encode the companion as a `'TPOR'` blob. Never partial: a `dest` that
+/// cannot hold the whole thing is `error.BufferTooSmall` and nothing is
+/// written, because half a companion is a wrong one.
+pub fn encodeOrigins(origins: *const exporter.Origins, dest: []u8) Error![]u8 {
+    if (dest.len < originsEncodedLen(origins)) return error.BufferTooSmall;
+
+    std.mem.writeInt(u32, dest[0..4], ORIGINS_MAGIC, .little);
+    std.mem.writeInt(u32, dest[4..8], ORIGINS_VERSION, .little);
+    std.mem.writeInt(u32, dest[8..12], @intCast(origins.writes.len), .little);
+    std.mem.writeInt(u32, dest[12..16], @intCast(origins.origins.len), .little);
+    var off: usize = ORIGINS_HEADER_LEN;
+    for (origins.writes) |w| {
+        std.mem.writeInt(u32, dest[off..][0..4], w.entry, .little);
+        std.mem.writeInt(u32, dest[off + 4 ..][0..4], @intCast(w.contributions.len), .little);
+        off += 8;
+        for (w.contributions) |c| {
+            std.mem.writeInt(u32, dest[off..][0..4], c.span.start, .little);
+            std.mem.writeInt(u32, dest[off + 4 ..][0..4], c.span.end, .little);
+            dest[off + 8] = @intFromEnum(c.role);
+            dest[off + 9] = if (c.edge) |e| @intFromEnum(e) else 0xff;
+            std.mem.writeInt(u16, dest[off + 10 ..][0..2], 0, .little);
+            writeOptU32(dest, off + 12, c.place);
+            writeOptU32(dest, off + 16, c.bind);
+            writeOptU32(dest, off + 20, c.child);
+            writeOptU32(dest, off + 24, c.repeat);
+            off += ORIGIN_CONTRIBUTION_LEN;
+        }
+    }
+    for (origins.origins) |o| {
+        writeOriginRecord(dest, off, o);
+        off += ORIGIN_RECORD_LEN;
+    }
+    std.debug.assert(off == originsEncodedLen(origins));
+    return dest[0..off];
+}
+
+/// An optional ordinal as the wire carries it: the value, or 0xffffffff.
+fn writeOptU32(dest: []u8, at: usize, value: ?u32) void {
+    std.mem.writeInt(u32, dest[at..][0..4], value orelse std.math.maxInt(u32), .little);
+}
+
+/// One fixed `'TPOR'` origin record at `at`.
+fn writeOriginRecord(dest: []u8, at: usize, o: exporter.OriginRecord) void {
+    std.mem.writeInt(u32, dest[at..][0..4], o.lane, .little);
+    dest[at + 4] = @intFromEnum(o.kind);
+    dest[at + 5] = @intFromEnum(o.outside);
+    dest[at + 6] = @intFromBool(o.until != null);
+    dest[at + 7] = 0;
+    writeLandmark(dest, at + 8, o.from);
+    if (o.until) |u| {
+        writeLandmark(dest, at + 56, u);
+    } else {
+        @memset(dest[at + 56 ..][0..48], 0);
+    }
+}
+
+/// One landmark's fixed 48 bytes at `at`: tick, edge, reserved, then its
+/// four spans. The until half reuses the same layout at its own offset.
+fn writeLandmark(dest: []u8, at: usize, lm: exporter.score.Landmark) void {
+    std.mem.writeInt(i64, dest[at..][0..8], lm.tick, .little);
+    dest[at + 8] = @intFromEnum(lm.edge);
+    @memset(dest[at + 9 ..][0..7], 0);
+    writeSpan(dest, at + 16, lm.form);
+    writeSpan(dest, at + 24, lm.target);
+    writeSpan(dest, at + 32, lm.offset);
+    writeSpan(dest, at + 40, lm.declaration);
+}
+
+// ---------------------------------------------------------------------------
 // 'TPPH' — one playhead out
 // ---------------------------------------------------------------------------
 
@@ -650,8 +1229,8 @@ pub fn encodeRefusal(why: Refusal, dest: []u8) Error![]u8 {
 /// the real decoder; this is what lets a test assert the stream's shape
 /// without trusting it.
 const Walked = struct {
-    ids: [8]u32 = @splat(0),
-    payloads: [8][]const u8 = @splat(&.{}),
+    ids: [16]u32 = @splat(0),
+    payloads: [16][]const u8 = @splat(&.{}),
     len: usize = 0,
 
     fn of(blob: []const u8) Walked {
@@ -691,6 +1270,47 @@ const two_segment_doc =
     \\  (note :at 0bar :dur 1b :key 36 :vel 110)
     \\  (note :at 1bar :dur 1b :key 38 :vel 90))
 ;
+
+/// A document carrying every relation shape the wire has: a section
+/// closed by a relation and one by a literal `:until` (and one by
+/// `:dur`), cue ids with a cue that has none, and a note, a keyframe and
+/// a clip placed on landmarks.
+const relation_doc =
+    \\(timeline :title "relations" :length 8bar)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0q :sig [4 4])
+    \\(cue :id accent :name "Drum accent" :at 2b)
+    \\(cue :name "unnamed" :at (at-cue accent 2b))
+    \\(section :name wide :at 0b :until (start close))
+    \\(section :name close :at 4b :until 8b)
+    \\(section :name chorus :at 8b :dur 8b)
+    \\(lane :name glow :kind curve
+    \\  (keyframe :at (start chorus -1b) :value 0.5)
+    \\  (keyframe :at 9b :value 1))
+    \\(lane :name hit :kind notes
+    \\  (note :at (at-cue accent 1q) :dur 0.25b :key 60 :vel 100))
+    \\(lane :name fill :kind notes
+    \\  (clip :phrase jump :at (end close -1b) :repeat 2))
+    \\(phrase :name jump :length 2b
+    \\  (lane :name launch :kind notes
+    \\    (note :at 0b :dur 0.25b :key 62 :vel 90)))
+;
+
+/// One `'TREL'` field, by its offset in the 64-byte record.
+fn relU32(payload: []const u8, off: usize) u32 {
+    return std.mem.readInt(u32, payload[off..][0..4], .little);
+}
+
+/// One `'TREL'` tick.
+fn relI64(payload: []const u8, off: usize) i64 {
+    return std.mem.readInt(i64, payload[off..][0..8], .little);
+}
+
+/// Whether a blob carries a given section — the absence assertion the
+/// presence rules need.
+fn hasSection(blob: []const u8, id: u32) bool {
+    return Walked.of(blob).find(id) != null;
+}
 
 fn deriveDoc(gpa: std.mem.Allocator, source: [:0]const u8) !struct {
     result: @import("doc/fromSjon.zig").Result,
@@ -744,6 +1364,10 @@ test "TprAbi: the magics are four-character codes read little-endian" {
     try testing.expectEqualStrings(
         "TLAN",
         &@as([4]u8, @bitCast(std.mem.nativeToLittle(u32, LANES_SECTION_ID))),
+    );
+    try testing.expectEqualStrings(
+        "TPLC",
+        &@as([4]u8, @bitCast(std.mem.nativeToLittle(u32, PLACEMENTS_SECTION_ID))),
     );
 }
 
@@ -845,6 +1469,181 @@ test "TprAbi: 'TPTL' — a list with nothing in it has no section at all" {
     }, walked.ids[0..walked.len]);
 }
 
+test "TprAbi: 'TPTL' — cue ids, section ends and relations follow 'TLAN'" {
+    const gpa = testing.allocator;
+    var loaded = try deriveDoc(gpa, relation_doc);
+    defer loaded.result.deinit();
+    var d = loaded.derived;
+    defer d.deinit();
+
+    const buf = try gpa.alloc(u8, timelineEncodedLen(&d));
+    defer gpa.free(buf);
+    const blob = try encodeTimeline(&d, buf);
+    try testing.expectEqual(timelineEncodedLen(&d), blob.len);
+
+    // The three new sections ride after the lane index, in their own
+    // fixed order, and nothing else was added.
+    const walked: Walked = .of(blob);
+    try testing.expectEqualSlices(u32, &.{
+        SEGMENTS_SECTION_ID,
+        METERS_SECTION_ID,
+        BARS_SECTION_ID,
+        SECTIONS_SECTION_ID,
+        CUES_SECTION_ID,
+        LANES_SECTION_ID,
+        CUE_IDS_SECTION_ID,
+        SECTION_ENDS_SECTION_ID,
+        RELATIONS_SECTION_ID,
+    }, walked.ids[0..walked.len]);
+
+    // 'TCID' is index-parallel to 'TCUE': a cue with no `:id` still has
+    // its record, with `id_len 0`.
+    const ids = walked.find(CUE_IDS_SECTION_ID).?;
+    try testing.expectEqual(@as(u32, 2), relU32(ids, 0));
+    try testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, ids[4..6], .little));
+    try testing.expectEqualStrings("accent", ids[8..14]);
+    const second_cue = 4 + 4 + 6;
+    try testing.expectEqual(@as(u16, 0), std.mem.readInt(u16, ids[second_cue..][0..2], .little));
+    try testing.expectEqual(second_cue + 4, ids.len);
+
+    // 'TEND': one 8-byte kind per section — relational `:until`, literal
+    // `:until`, then `:dur`.
+    const ends = walked.find(SECTION_ENDS_SECTION_ID).?;
+    try testing.expectEqual(@as(u32, 3), relU32(ends, 0));
+    try testing.expectEqual(@as(u8, 2), ends[4]);
+    try testing.expectEqual(@as(u8, 1), ends[4 + SECTION_END_REC_LEN]);
+    try testing.expectEqual(@as(u8, 0), ends[4 + 2 * SECTION_END_REC_LEN]);
+    // The reserved tail of a record is zeroed, never garbage.
+    for (ends[5 .. 4 + SECTION_END_REC_LEN]) |b| try testing.expectEqual(@as(u8, 0), b);
+
+    // 'TREL': document order — `wide`'s end relation, the named cue's
+    // `:at` relation, then the keyframe, the note and the clip, with
+    // every field the host reads.
+    const rels = walked.find(RELATIONS_SECTION_ID).?;
+    try testing.expectEqual(@as(u32, 5), relU32(rels, 0));
+    try testing.expectEqual(@as(u32, 0), relU32(rels, 4));
+    const records = rels[8..];
+    try testing.expectEqual(5 * RELATION_REC_LEN, records.len);
+
+    const wide = records[0..RELATION_REC_LEN];
+    try testing.expectEqual(4 * time.Grid.TPQ, relI64(wide, 0));
+    try testing.expectEqual(@intFromEnum(RelOwner.section_end), wide[8]);
+    try testing.expectEqual(@intFromEnum(time.Relations.Edge.start), wide[9]);
+    try testing.expectEqual(@intFromEnum(RelLandmark.section), wide[10]);
+    try testing.expectEqual(@intFromEnum(RelScope.timeline), wide[11]);
+    try testing.expectEqual(@as(u8, 0xff), wide[12]); // no offset written
+    try testing.expectEqual(@as(u32, 0), relU32(wide, 24)); // wide
+    try testing.expectEqual(std.math.maxInt(u32), relU32(wide, 28)); // no item
+    try testing.expectEqual(std.math.maxInt(u32), relU32(wide, 32)); // no phrase
+    try testing.expectEqual(@as(u32, 1), relU32(wide, 36)); // close
+    try testing.expectEqualStrings(
+        "(start close)",
+        relation_doc[relU32(wide, 40)..relU32(wide, 44)],
+    );
+    try testing.expectEqualStrings(
+        "close",
+        relation_doc[relU32(wide, 48)..relU32(wide, 52)],
+    );
+    try testing.expectEqual(@as(u32, 0), relU32(wide, 56)); // no offset token
+    try testing.expectEqual(@as(u32, 0), relU32(wide, 60));
+
+    const cue = records[RELATION_REC_LEN..][0..RELATION_REC_LEN];
+    try testing.expectEqual(4 * time.Grid.TPQ, relI64(cue, 0));
+    try testing.expectEqual(@intFromEnum(RelOwner.cue), cue[8]);
+    try testing.expectEqual(@intFromEnum(time.Relations.Edge.at_cue), cue[9]);
+    try testing.expectEqual(@intFromEnum(RelLandmark.cue), cue[10]);
+    try testing.expectEqual(@intFromEnum(time.Pos.Unit.b), cue[12]);
+    try testing.expectEqual(@as(u32, 1), relU32(cue, 24)); // second cue
+    try testing.expectEqual(std.math.maxInt(u32), relU32(cue, 28)); // no item
+    try testing.expectEqual(@as(u32, 0), relU32(cue, 36)); // cue accent
+    try testing.expectEqualStrings(
+        "accent",
+        relation_doc[relU32(cue, 48)..relU32(cue, 52)],
+    );
+
+    const glow = records[2 * RELATION_REC_LEN ..][0..RELATION_REC_LEN];
+    try testing.expectEqual(7 * time.Grid.TPQ, relI64(glow, 0));
+    try testing.expectEqual(@intFromEnum(RelOwner.keyframe), glow[8]);
+    try testing.expectEqual(@intFromEnum(time.Pos.Unit.b), glow[12]);
+    try testing.expectEqual(@as(u32, 0), relU32(glow, 24)); // lane glow
+    try testing.expectEqual(@as(u32, 0), relU32(glow, 28)); // first keyframe
+    try testing.expectEqual(@as(u32, 2), relU32(glow, 36)); // chorus
+    try testing.expectEqual(
+        @as(u64, @bitCast(@as(f64, -1))),
+        std.mem.readInt(u64, glow[16..24], .little),
+    );
+
+    const hit = records[3 * RELATION_REC_LEN ..][0..RELATION_REC_LEN];
+    try testing.expectEqual(2 * time.Grid.TPQ + time.Grid.TPQ, relI64(hit, 0));
+    try testing.expectEqual(@intFromEnum(RelOwner.note), hit[8]);
+    try testing.expectEqual(@intFromEnum(time.Relations.Edge.at_cue), hit[9]);
+    try testing.expectEqual(@intFromEnum(RelLandmark.cue), hit[10]);
+    try testing.expectEqual(@intFromEnum(time.Pos.Unit.q), hit[12]);
+    try testing.expectEqual(@as(u32, 1), relU32(hit, 24)); // lane hit
+    try testing.expectEqual(@as(u32, 0), relU32(hit, 36)); // cue accent
+
+    const clip = records[4 * RELATION_REC_LEN ..][0..RELATION_REC_LEN];
+    try testing.expectEqual(7 * time.Grid.TPQ, relI64(clip, 0));
+    try testing.expectEqual(@intFromEnum(RelOwner.clip), clip[8]);
+    try testing.expectEqual(@intFromEnum(time.Relations.Edge.end), clip[9]);
+    try testing.expectEqual(@as(u32, 2), relU32(clip, 24)); // lane fill
+    try testing.expectEqual(@as(u32, 1), relU32(clip, 36)); // close
+}
+
+test "TprAbi: 'TPTL' — each relation section rides only when it has something to carry" {
+    const gpa = testing.allocator;
+    {
+        // A cue id alone: 'TCID' and nothing after it.
+        var loaded = try deriveDoc(
+            gpa,
+            "(timeline :length 4bar)\n(cue :id a :name \"x\" :at 1b)\n",
+        );
+        defer loaded.result.deinit();
+        var d = loaded.derived;
+        defer d.deinit();
+        const buf = try gpa.alloc(u8, timelineEncodedLen(&d));
+        defer gpa.free(buf);
+        const blob = try encodeTimeline(&d, buf);
+        try testing.expect(hasSection(blob, CUE_IDS_SECTION_ID));
+        try testing.expect(!hasSection(blob, SECTION_ENDS_SECTION_ID));
+        try testing.expect(!hasSection(blob, RELATIONS_SECTION_ID));
+    }
+    {
+        // A literal `:until` alone: 'TEND' and nothing else.
+        var loaded = try deriveDoc(
+            gpa,
+            "(timeline :length 4bar)\n(section :name a :at 0b :until 2b)\n",
+        );
+        defer loaded.result.deinit();
+        var d = loaded.derived;
+        defer d.deinit();
+        const buf = try gpa.alloc(u8, timelineEncodedLen(&d));
+        defer gpa.free(buf);
+        const blob = try encodeTimeline(&d, buf);
+        try testing.expect(!hasSection(blob, CUE_IDS_SECTION_ID));
+        try testing.expect(hasSection(blob, SECTION_ENDS_SECTION_ID));
+        try testing.expect(!hasSection(blob, RELATIONS_SECTION_ID));
+    }
+    {
+        // A content relation under a `:dur` section: 'TREL' alone.
+        var loaded = try deriveDoc(
+            gpa,
+            "(timeline :length 4bar)\n" ++
+                "(section :name a :at 0b :dur 4b)\n" ++
+                "(lane :name glow :kind curve (keyframe :at (start a) :value 1))\n",
+        );
+        defer loaded.result.deinit();
+        var d = loaded.derived;
+        defer d.deinit();
+        const buf = try gpa.alloc(u8, timelineEncodedLen(&d));
+        defer gpa.free(buf);
+        const blob = try encodeTimeline(&d, buf);
+        try testing.expect(!hasSection(blob, CUE_IDS_SECTION_ID));
+        try testing.expect(!hasSection(blob, SECTION_ENDS_SECTION_ID));
+        try testing.expect(hasSection(blob, RELATIONS_SECTION_ID));
+    }
+}
+
 test "TprAbi: 'TPTL' — one byte short is a refusal, never a partial blob" {
     const gpa = testing.allocator;
     var loaded = try deriveDoc(gpa, two_segment_doc);
@@ -859,6 +1658,19 @@ test "TprAbi: 'TPTL' — one byte short is a refusal, never a partial blob" {
     try testing.expectError(error.BufferTooSmall, encodeTimeline(&d, buf[0 .. exact - 1]));
     // Nothing was written: half a timeline is a wrong timeline.
     for (buf) |b| try testing.expectEqual(@as(u8, 0xaa), b);
+
+    // The same claim with all three relation sections on the wire: the
+    // size is one statement, so the last byte is refused like any other.
+    var related = try deriveDoc(gpa, relation_doc);
+    defer related.result.deinit();
+    var r = related.derived;
+    defer r.deinit();
+    const exact_r = timelineEncodedLen(&r);
+    const buf_r = try gpa.alloc(u8, exact_r);
+    defer gpa.free(buf_r);
+    @memset(buf_r, 0xaa);
+    try testing.expectError(error.BufferTooSmall, encodeTimeline(&r, buf_r[0 .. exact_r - 1]));
+    for (buf_r) |b| try testing.expectEqual(@as(u8, 0xaa), b);
 }
 
 test "TprAbi: 'TPTL' — a 70 000-byte cue name rides cut at a UTF-8 boundary, never wrapped" {
@@ -1119,4 +1931,372 @@ test "TprAbi: 'TPMP', one byte short is a refusal, never a partial blob" {
     @memset(buf, 0xaa);
     try testing.expectError(error.BufferTooSmall, encodeMap(score.map, buf[0 .. exact - 1]));
     for (buf) |b| try testing.expectEqual(@as(u8, 0xaa), b);
+}
+
+/// The companion's fixture: one placement on a relation and two formula
+/// lanes, one `since` and one `progress` — every field of every record.
+const origins_doc: [:0]const u8 =
+    \\(timeline :title "origins" :length 8bar :end hold)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0q :sig [4 4])
+    \\(cue :id accent :name "Drum accent" :at 2b)
+    \\(section :name close :at 4b :until 8b)
+    \\(lane :name call-time :kind formula :target callAge :expr (since (at-cue accent)))
+    \\(lane :name push :kind formula :target pushAmt
+    \\  :expr (progress (start close) (end close) :outside extend))
+    \\(phrase :name jump :length 2b
+    \\  (lane :name launch :kind notes
+    \\    (note :at 0b :dur 0.25b :key 60 :vel 100)))
+    \\(place :phrase jump :at (start close -1b) :repeat 2
+    \\  (bind :lane launch :target jumpPacket))
+;
+
+/// One contribution as the test decoder reads it.
+const DecodedContribution = struct {
+    span: Diag.Span,
+    role: u8,
+    edge: u8,
+    place: ?u32,
+    bind: ?u32,
+    child: ?u32,
+    repeat: ?u32,
+};
+
+/// One write as the test decoder reads it.
+const DecodedWrite = struct {
+    entry: u32,
+    contributions: []DecodedContribution,
+};
+
+/// One origin record as the test decoder reads it.
+const DecodedOrigin = struct {
+    lane: u32,
+    kind: u8,
+    outside: u8,
+    has_until: bool,
+    from_tick: i64,
+    from_edge: u8,
+    from_form: Diag.Span,
+    from_target: Diag.Span,
+    from_offset: Diag.Span,
+    from_decl: Diag.Span,
+    until_tick: i64,
+    until_edge: u8,
+    until_form: Diag.Span,
+    until_target: Diag.Span,
+    until_offset: Diag.Span,
+    until_decl: Diag.Span,
+};
+
+/// A minimal `'TPOR'` reader, for the tests alone: the JS glue is the
+/// real decoder; this is what lets a test assert the round trip without
+/// trusting the encoder's own field order.
+fn decodeOriginsForTest(arena: std.mem.Allocator, blob: []const u8) !struct {
+    writes: []DecodedWrite,
+    origins: []DecodedOrigin,
+} {
+    const dv = struct {
+        fn readU32(b: []const u8, off: usize) u32 {
+            return std.mem.readInt(u32, b[off..][0..4], .little);
+        }
+        fn readI64(b: []const u8, off: usize) i64 {
+            return std.mem.readInt(i64, b[off..][0..8], .little);
+        }
+        fn span(b: []const u8, off: usize) Diag.Span {
+            return .{ .start = readU32(b, off), .end = readU32(b, off + 4) };
+        }
+        fn optional(x: u32) ?u32 {
+            return if (x == std.math.maxInt(u32)) null else x;
+        }
+    };
+    try testing.expectEqual(ORIGINS_MAGIC, dv.readU32(blob, 0));
+    try testing.expectEqual(ORIGINS_VERSION, dv.readU32(blob, 4));
+    const write_count = dv.readU32(blob, 8);
+    const origin_count = dv.readU32(blob, 12);
+    var off: usize = ORIGINS_HEADER_LEN;
+    const writes = try arena.alloc(DecodedWrite, write_count);
+    for (writes) |*w| {
+        w.entry = dv.readU32(blob, off);
+        const count = dv.readU32(blob, off + 4);
+        off += 8;
+        w.contributions = try arena.alloc(DecodedContribution, count);
+        for (w.contributions) |*c| {
+            c.span = dv.span(blob, off);
+            c.role = blob[off + 8];
+            c.edge = blob[off + 9];
+            c.place = dv.optional(dv.readU32(blob, off + 12));
+            c.bind = dv.optional(dv.readU32(blob, off + 16));
+            c.child = dv.optional(dv.readU32(blob, off + 20));
+            c.repeat = dv.optional(dv.readU32(blob, off + 24));
+            off += ORIGIN_CONTRIBUTION_LEN;
+        }
+    }
+    const origins = try arena.alloc(DecodedOrigin, origin_count);
+    for (origins) |*o| {
+        const at = off;
+        o.lane = dv.readU32(blob, at);
+        o.kind = blob[at + 4];
+        o.outside = blob[at + 5];
+        o.has_until = blob[at + 6] != 0;
+        o.from_tick = dv.readI64(blob, at + 8);
+        o.from_edge = blob[at + 16];
+        o.from_form = dv.span(blob, at + 24);
+        o.from_target = dv.span(blob, at + 32);
+        o.from_offset = dv.span(blob, at + 40);
+        o.from_decl = dv.span(blob, at + 48);
+        o.until_tick = dv.readI64(blob, at + 56);
+        o.until_edge = blob[at + 64];
+        o.until_form = dv.span(blob, at + 72);
+        o.until_target = dv.span(blob, at + 80);
+        o.until_offset = dv.span(blob, at + 88);
+        o.until_decl = dv.span(blob, at + 96);
+        off += ORIGIN_RECORD_LEN;
+    }
+    try testing.expectEqual(blob.len, off);
+    return .{ .writes = writes, .origins = origins };
+}
+
+test "TprAbi: 'TPOR', the header, then a write per entry and the origin records" {
+    const gpa = testing.allocator;
+    var loaded = try deriveDoc(gpa, origins_doc);
+    defer loaded.result.deinit();
+    var derived = loaded.derived;
+    defer derived.deinit();
+    var score = try exporter.exportScore(gpa, &loaded.result.doc, &derived, &.{}, .{});
+    defer score.deinit();
+    try testing.expectEqual(@as(usize, 0), score.diags.items().len);
+    try testing.expect(score.origins.writes.len > 0);
+    try testing.expectEqual(@as(usize, 2), score.origins.origins.len);
+
+    const buf = try gpa.alloc(u8, originsEncodedLen(&score.origins));
+    defer gpa.free(buf);
+    const blob = try encodeOrigins(&score.origins, buf);
+    try testing.expectEqual(buf.len, blob.len);
+    try testing.expectEqualStrings("TPOR", blob[0..4]);
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const got = try decodeOriginsForTest(arena_state.allocator(), blob);
+
+    // Round trip: every write, in order, with its entry and every field.
+    try testing.expectEqual(score.origins.writes.len, got.writes.len);
+    for (score.origins.writes, got.writes) |want, have| {
+        try testing.expectEqual(want.entry, have.entry);
+        try testing.expectEqual(want.contributions.len, have.contributions.len);
+        for (want.contributions, have.contributions) |wc, hc| {
+            try testing.expectEqual(wc.span, hc.span);
+            try testing.expectEqual(@intFromEnum(wc.role), hc.role);
+            try testing.expectEqual(
+                if (wc.edge) |e| @as(u8, @intFromEnum(e)) else 0xff,
+                hc.edge,
+            );
+            try testing.expectEqual(wc.place, hc.place);
+            try testing.expectEqual(wc.bind, hc.bind);
+            try testing.expectEqual(wc.child, hc.child);
+            try testing.expectEqual(wc.repeat, hc.repeat);
+        }
+    }
+
+    // The placed writes name placement 0, binding 0, child 0 and both
+    // repeats; the origin records name their lane and both ends.
+    var repeats: [2]bool = @splat(false);
+    for (got.writes) |w| {
+        for (w.contributions) |c| {
+            if (c.role != @intFromEnum(@as(exporter.score.Role, .note))) continue;
+            try testing.expectEqual(@as(?u32, 0), c.place);
+            try testing.expectEqual(@as(?u32, 0), c.bind);
+            try testing.expectEqual(@as(?u32, 0), c.child);
+            repeats[c.repeat.?] = true;
+        }
+    }
+    try testing.expectEqualSlices(bool, &.{ true, true }, &repeats);
+    try testing.expectEqual(@as(u8, 1), got.origins[1].kind);
+    try testing.expectEqual(@as(u8, 1), got.origins[1].outside);
+    try testing.expect(got.origins[1].has_until);
+    try testing.expectEqual(
+        @as(i64, 4 * time.Grid.TPQ),
+        got.origins[1].from_tick,
+    );
+    try testing.expectEqual(
+        @as(i64, 8 * time.Grid.TPQ),
+        got.origins[1].until_tick,
+    );
+}
+
+test "TprAbi: 'TPOR', one byte short is a refusal, never a partial blob" {
+    const gpa = testing.allocator;
+    var loaded = try deriveDoc(gpa, origins_doc);
+    defer loaded.result.deinit();
+    var derived = loaded.derived;
+    defer derived.deinit();
+    var score = try exporter.exportScore(gpa, &loaded.result.doc, &derived, &.{}, .{});
+    defer score.deinit();
+
+    const exact = originsEncodedLen(&score.origins);
+    const buf = try gpa.alloc(u8, exact);
+    defer gpa.free(buf);
+    @memset(buf, 0xaa);
+    try testing.expectError(
+        error.BufferTooSmall,
+        encodeOrigins(&score.origins, buf[0 .. exact - 1]),
+    );
+    for (buf) |b| try testing.expectEqual(@as(u8, 0xaa), b);
+}
+
+test "TprAbi: 'TREL' — a placement and an origin's ends ride like a keyframe's relation" {
+    const gpa = testing.allocator;
+    var loaded = try deriveDoc(gpa, origins_doc);
+    defer loaded.result.deinit();
+    var d = loaded.derived;
+    defer d.deinit();
+
+    const buf = try gpa.alloc(u8, timelineEncodedLen(&d));
+    defer gpa.free(buf);
+    const blob = try encodeTimeline(&d, buf);
+    const trel = Walked.of(blob).find(RELATIONS_SECTION_ID).?;
+    const count = relU32(trel, 0);
+    // One placement and three origin edges (a `since` and a `progress`'s
+    // two): no section, cue or lane content above is relational here.
+    try testing.expectEqual(@as(u32, 4), count);
+    try testing.expectEqual(RELATIONS_PAYLOAD_PREFIX_LEN + count * RELATION_REC_LEN, trel.len);
+
+    // The placement: owner 6, owner_index 0, item_index 0xffffffff, tick
+    // 3b, and the relation form's own span.
+    const place = trel[RELATIONS_PAYLOAD_PREFIX_LEN..];
+    try testing.expectEqual(@intFromEnum(RelOwner.placement), place[8]);
+    try testing.expectEqual(@as(u32, 0), relU32(place, 24));
+    try testing.expectEqual(std.math.maxInt(u32), relU32(place, 28));
+    try testing.expectEqual(@as(i64, 3 * time.Grid.TPQ), relI64(place, 0));
+    try testing.expectEqualStrings(
+        "(start close -1b)",
+        origins_doc[relU32(place, 40)..relU32(place, 44)],
+    );
+
+    // The origins: lane 0's `from`, then lane 1's `from` and `until`,
+    // index-parallel to `Doc.lanes`.
+    const from0 = trel[RELATIONS_PAYLOAD_PREFIX_LEN + RELATION_REC_LEN ..];
+    try testing.expectEqual(@intFromEnum(RelOwner.origin_from), from0[8]);
+    try testing.expectEqual(@as(u32, 0), relU32(from0, 24));
+    try testing.expectEqual(@as(u32, 0), relU32(from0, 28));
+    try testing.expectEqual(@as(i64, 2 * time.Grid.TPQ), relI64(from0, 0));
+    const from1 = trel[RELATIONS_PAYLOAD_PREFIX_LEN + 2 * RELATION_REC_LEN ..];
+    try testing.expectEqual(@intFromEnum(RelOwner.origin_from), from1[8]);
+    try testing.expectEqual(@as(u32, 1), relU32(from1, 24));
+    const until1 = trel[RELATIONS_PAYLOAD_PREFIX_LEN + 3 * RELATION_REC_LEN ..];
+    try testing.expectEqual(@intFromEnum(RelOwner.origin_until), until1[8]);
+    try testing.expectEqual(@as(u32, 1), relU32(until1, 24));
+    try testing.expectEqual(@as(i64, 8 * time.Grid.TPQ), relI64(until1, 0));
+}
+
+test "TprAbi: 'TREL' — a document with no placement or origin keeps its records" {
+    const gpa = testing.allocator;
+    var loaded = try deriveDoc(gpa, relation_doc);
+    defer loaded.result.deinit();
+    var d = loaded.derived;
+    defer d.deinit();
+
+    const buf = try gpa.alloc(u8, timelineEncodedLen(&d));
+    defer gpa.free(buf);
+    const blob = try encodeTimeline(&d, buf);
+    const trel = Walked.of(blob).find(RELATIONS_SECTION_ID).?;
+    // Exactly the five relations the fixture always had: no appended
+    // owner ever appears, so the bytes did not grow.
+    const count = relU32(trel, 0);
+    try testing.expectEqual(@as(u32, 5), count);
+    try testing.expectEqual(RELATIONS_PAYLOAD_PREFIX_LEN + count * RELATION_REC_LEN, trel.len);
+    for (0..count) |i| {
+        const at = RELATIONS_PAYLOAD_PREFIX_LEN + i * RELATION_REC_LEN;
+        try testing.expect(trel[at + 8] <= @intFromEnum(RelOwner.clip));
+    }
+    try testing.expect(!hasSection(blob, PLACEMENTS_SECTION_ID));
+}
+
+/// A placement document for the 'TPLC' tests: two binds, the events one
+/// on the packet target and the curve one on `recall`.
+const placement_doc: [:0]const u8 =
+    \\(timeline :length 8b :end hold)
+    \\(tempo-point :at 0q :us 500000)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\(phrase :name jump :length 4b
+    \\  (lane :name launch :kind events
+    \\    (event :at 0b))
+    \\  (lane :name return-home :kind curve
+    \\    (keyframe :at 0b :value 0 :ease hold)))
+    \\(place :phrase jump :at 0b :repeat 1
+    \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+    \\  (bind :lane return-home :target recall))
+;
+
+test "TprAbi: 'TPLC' — the placement lanes follow the last section, bind by bind" {
+    const gpa = testing.allocator;
+    var loaded = try deriveDoc(gpa, placement_doc);
+    defer loaded.result.deinit();
+    var d = loaded.derived;
+    defer d.deinit();
+
+    const buf = try gpa.alloc(u8, timelineEncodedLen(&d));
+    defer gpa.free(buf);
+    const blob = try encodeTimeline(&d, buf);
+    try testing.expectEqual(timelineEncodedLen(&d), blob.len);
+
+    const walked: Walked = .of(blob);
+    try testing.expectEqual(PLACEMENTS_SECTION_ID, walked.ids[walked.len - 1]);
+    // 'TLAN' lists the declared lanes first and the placement lanes
+    // after them; the document declares none, so the two placements are
+    // the whole index.
+    const lanes = walked.find(LANES_SECTION_ID).?;
+    try testing.expectEqual(@as(u32, 2), relU32(lanes, 0));
+
+    const plc = walked.find(PLACEMENTS_SECTION_ID).?;
+    try testing.expectEqual(@as(u32, 2), relU32(plc, 0));
+    try testing.expectEqual(@as(u32, 0), relU32(plc, 4));
+    const first = plc[PLACEMENTS_PAYLOAD_PREFIX_LEN..];
+    try testing.expectEqual(@as(u32, 0), relU32(first, 0)); // place 0
+    try testing.expectEqual(@as(u32, 0), relU32(first, 4)); // bind 0
+    try testing.expectEqual(@as(u8, 1), first[8]); // packet
+    try testing.expectEqual(@as(u16, 10), std.mem.readInt(u16, first[12..14], .little));
+    try testing.expectEqualStrings("jumpPacket", first[PLACEMENT_REC_LEN..][0..10]);
+    const second = first[PLACEMENT_REC_LEN + 10 ..];
+    try testing.expectEqual(@as(u32, 0), relU32(second, 0));
+    try testing.expectEqual(@as(u32, 1), relU32(second, 4));
+    try testing.expectEqual(@as(u8, 0), second[8]); // no output
+    try testing.expectEqual(@as(u16, 6), std.mem.readInt(u16, second[12..14], .little));
+    try testing.expectEqualStrings("recall", second[PLACEMENT_REC_LEN..][0..6]);
+}
+
+test "TprAbi: 'TPLC' — a legacy derivation has no placement section" {
+    const gpa = testing.allocator;
+    var loaded = try deriveDoc(gpa, two_segment_doc);
+    defer loaded.result.deinit();
+    var d = loaded.derived;
+    defer d.deinit();
+
+    const buf = try gpa.alloc(u8, timelineEncodedLen(&d));
+    defer gpa.free(buf);
+    const blob = try encodeTimeline(&d, buf);
+    try testing.expect(!hasSection(blob, PLACEMENTS_SECTION_ID));
+    // The legacy section list, unchanged: the new section is absent, not
+    // an empty one.
+    const walked: Walked = .of(blob);
+    try testing.expectEqualSlices(u32, &.{
+        SEGMENTS_SECTION_ID,
+        METERS_SECTION_ID,
+        BARS_SECTION_ID,
+        SECTIONS_SECTION_ID,
+        CUES_SECTION_ID,
+        LANES_SECTION_ID,
+    }, walked.ids[0..walked.len]);
+}
+
+test "TprAbi: 'TPLC' — one byte short is a refusal" {
+    const gpa = testing.allocator;
+    var loaded = try deriveDoc(gpa, placement_doc);
+    defer loaded.result.deinit();
+    var d = loaded.derived;
+    defer d.deinit();
+
+    const exact = timelineEncodedLen(&d);
+    const buf = try gpa.alloc(u8, exact - 1);
+    defer gpa.free(buf);
+    try testing.expectError(error.BufferTooSmall, encodeTimeline(&d, buf));
 }

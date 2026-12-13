@@ -53,6 +53,18 @@ const Map = time.TimeMap.TimeMap;
 /// shorter spellings missed.
 pub const MAX_FRAC_DIGITS: usize = 17;
 
+/// The longest fraction an EXACT fixed decimal may carry. Fixed notation
+/// spends digits on the integer part and on leading zeros, so the
+/// shortest spelling that reads back as a particular f64 needs more than
+/// its 17 significant digits: a pacer tick inside the first beat is
+/// `0.00000555…` and needs twenty-odd of them, and the search below is
+/// bounded by this constant rather than by f64's precision.
+pub const MAX_EXACT_FRAC_DIGITS: usize = 40;
+
+/// Enough for an `i128` integer part (39 digits), the point and the
+/// fraction above.
+pub const exact_buf_len: usize = 39 + 1 + MAX_EXACT_FRAC_DIGITS;
+
 /// Enough for `9223372036854775808.` + 17 digits.
 /// The widest decimal `fixed` writes: an `i128` integer part (39 digits),
 /// the point, and `MAX_FRAC_DIGITS + 1` fraction digits — the widening
@@ -447,6 +459,94 @@ fn firstAtOrAbove(target: i64, rate: f64) i128 {
     return m;
 }
 
+/// The shortest FIXED decimal `D` — no exponent — with
+/// `std.fmt.parseFloat(f64, D) == value` exactly, or null when 0..
+/// `MAX_EXACT_FRAC_DIGITS` fractional digits hold none.
+///
+/// This is the origin lowerer's `N(P)`: pacer binds a beat as
+/// `tick / ticks_per_beat`, one f64 division, and an origin's replacement
+/// must read back as exactly that quotient so `(- beat N)` is 0 at the
+/// origin's tick. Unlike `shortestFloor`, the target is an f64 rather than
+/// an integer, so the check is `parseFloat` — the conversion SJON's
+/// parser performs — and the candidate grid is the fixed decimals with
+/// `k` fractional digits: at each `k` the nearest few are checked,
+/// because the f64 product that names them is itself rounded. Bounded by
+/// the constant above; no libm anywhere.
+pub fn shortestExact(buf: []u8, value: f64) ?[]const u8 {
+    std.debug.assert(buf.len >= exact_buf_len);
+    if (!std.math.isFinite(value) or value < 0) return null;
+    // Below 2^126, so `@intFromFloat` to i128 cannot leave its range.
+    const i128_reach: f64 = 0x1p126;
+    var scale: f64 = 1;
+    // `k` is the fractional digit count; one candidate grid per count.
+    for (0..MAX_EXACT_FRAC_DIGITS + 1) |k| {
+        if (k != 0) scale *= 10;
+        const scaled = value * scale;
+        if (!(scaled < i128_reach)) break;
+        const near: i128 = @intFromFloat(@round(scaled));
+        if (near > 0) {
+            if (exactAt(buf, near - 1, k, value)) |text| return text;
+        }
+        if (exactAt(buf, near, k, value)) |text| return text;
+        if (exactAt(buf, near + 1, k, value)) |text| return text;
+    }
+    return null;
+}
+
+/// `m / 10^k` as a fixed decimal, when it reads back as `value`.
+fn exactAt(buf: []u8, m: i128, k: usize, value: f64) ?[]const u8 {
+    const text = fixedExact(buf, m, k);
+    const back = std.fmt.parseFloat(f64, text) catch return null;
+    return if (back == value) text else null;
+}
+
+/// `m / 10^k` as a plain fixed decimal, digit by digit — `fixed`'s rule
+/// with the origin speller's wider domain (`k` up to 40, where `10^k`
+/// itself no longer fits an i128).
+fn fixedExact(buf: []u8, m: i128, k: usize) []const u8 {
+    std.debug.assert(m >= 0);
+    std.debug.assert(k <= MAX_EXACT_FRAC_DIGITS);
+    std.debug.assert(buf.len >= exact_buf_len);
+    if (k > 38) {
+        // `m` came from an i128, so it has at most 39 digits and is less
+        // than `10^k` here: the integer part is zero and the fraction is
+        // `m`'s digits after `k - digits` zeros.
+        var tail: [exact_buf_len]u8 = undefined;
+        // An i128 decimal is at most 39 digits, and `tail` holds 80: the
+        // write cannot run out of room.
+        const digits = std.fmt.bufPrint(&tail, "{d}", .{m}) catch unreachable;
+        var len: usize = 0;
+        buf[len] = '0';
+        len += 1;
+        buf[len] = '.';
+        len += 1;
+        const zeros = k - digits.len;
+        @memset(buf[len .. len + zeros], '0');
+        len += zeros;
+        @memcpy(buf[len .. len + digits.len], digits);
+        return buf[0 .. len + digits.len];
+    }
+    const scale = pow10(k);
+    const int_part = @divFloor(m, scale);
+    var frac = m - int_part * scale;
+    // The integer part is an i128, at most 39 digits; the point and at
+    // most 40 fraction digits follow, and `exact_buf_len` holds 80.
+    const head = std.fmt.bufPrint(buf, "{d}", .{int_part}) catch unreachable;
+    if (k == 0) return head;
+    var len = head.len;
+    buf[len] = '.';
+    len += 1;
+    var place = @divExact(scale, 10);
+    for (0..k) |_| {
+        const digit = @divFloor(frac, place);
+        buf[len] = '0' + @as(u8, @intCast(digit));
+        len += 1;
+        frac -= digit * place;
+        place = @divTrunc(place, 10);
+    }
+    return buf[0..len];
+}
+
 /// A decimal this module formatted always parses; an infinity for the
 /// unreachable case simply fails every comparison.
 fn parse(text: []const u8) f64 {
@@ -631,6 +731,43 @@ test "pos.inBpmRange: pacer's bpm-value bound is 1..1000" {
     try testing.expect(!inBpmRange(0.5));
     // Plan 08's example: `:qpm 600` in `[12 8]` is 1 200 pacer bpm.
     try testing.expect(!inBpmRange(pacerBpm(600, 8)));
+}
+
+test "pos.shortestExact: the shortest fixed decimal that reads back as the f64" {
+    var buf: [exact_buf_len]u8 = undefined;
+
+    // Whole beats and a quarter of one keep no trailing noise.
+    try testing.expectEqualStrings("0", shortestExact(&buf, 0).?);
+    try testing.expectEqualStrings("24", shortestExact(&buf, 24).?);
+    try testing.expectEqualStrings("24.25", shortestExact(&buf, 24.25).?);
+
+    // One pacer tick past 16b, through pacer's own division. The text
+    // must read back as exactly that f64, or `(- beat N)` is not 0 at
+    // the tick.
+    const tpb: f64 = 180_180;
+    const off_beat = @as(f64, @floatFromInt(16 * 180_180 + 1)) / tpb;
+    const text = shortestExact(&buf, off_beat).?;
+    try testing.expectEqual(off_beat, try std.fmt.parseFloat(f64, text));
+    try testing.expectEqualStrings("16.00000555000555", text);
+
+    // A tick inside the FIRST beat: fixed notation spends digits on
+    // leading zeros, so the shortest spelling is past f64's 17
+    // significant digits.
+    const first = 1.0 / tpb;
+    const small = shortestExact(&buf, first).?;
+    try testing.expectEqual(first, try std.fmt.parseFloat(f64, small));
+    try testing.expectEqualStrings("0.00000555000555000555", small);
+
+    // `[6 8]`'s beat is 120120 ticks, and a whole one still spells as an
+    // integer.
+    const six = @as(f64, @floatFromInt(7 * 120_120)) / 120_120.0;
+    try testing.expectEqualStrings("7", shortestExact(&buf, six).?);
+
+    // The three values a decimal cannot name, and the negative domain the
+    // origin lowerer never asks about.
+    try testing.expect(shortestExact(&buf, -1) == null);
+    try testing.expect(shortestExact(&buf, std.math.inf(f64)) == null);
+    try testing.expect(shortestExact(&buf, std.math.nan(f64)) == null);
 }
 
 test "pos.spellSeconds: the floor-interval rule against pacer's seconds -> ticks" {

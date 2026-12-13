@@ -41,6 +41,18 @@
 //! anchor's bytes, two notes overlapping, a clip's phrase, a scene's
 //! name — live in `checks.zig`, which this walk calls at the points
 //! where each becomes answerable.
+//!
+//! **A relation is resolved ONCE, with every landmark declared.** A
+//! position slot takes a literal or a relation to a landmark
+//! (`(start close)`, `(end close -1b)`, `(at-cue accent 0.25b)`), and a
+//! landmark may be written against one declared LATER. So sections and
+//! cues are first read as DEFINITIONS — a literal resolves where it
+//! always did, a relation is only named — and then, once the last of them
+//! is in, `Relations.resolve` settles the lot in dependency order and
+//! says what never could (`time/Relations.zig`). What settled is kept on
+//! the document and the lanes' content lands on it. A failed relation
+//! drops its slot exactly as a bad literal does, with one exception: a
+//! section that closes before it opens stays, empty.
 
 const std = @import("std");
 const sjon = @import("sjon");
@@ -48,6 +60,7 @@ const sjon = @import("sjon");
 const Diag = @import("../Diag.zig");
 const Grid = @import("../time/Grid.zig");
 const Pos = @import("../time/Pos.zig");
+const Relations = @import("../time/Relations.zig");
 const Schema = @import("../Schema.zig");
 const TimeMap = @import("../time/TimeMap.zig");
 const Doc = @import("Value.zig");
@@ -251,6 +264,12 @@ pub fn contentEnd(doc: *const Doc.Doc) i64 {
             end = @max(end, c.at +| @max(0, c.window(phrase)));
         }
     }
+    // A placement's whole window counts as a clip's does: the phrase's
+    // length times its plays, from `at`, whether or not anything sounds.
+    for (doc.places) |p| {
+        const phrase = doc.phraseByName(p.phrase) orelse continue;
+        end = @max(end, p.at +| (phrase.length *| p.plays()));
+    }
     return end;
 }
 
@@ -385,6 +404,7 @@ const Root = enum {
     cue,
     lane,
     phrase,
+    place,
     smf_dump,
     /// A `(midi/mtrk …)` root: part of the dump the `(midi/smf …)`
     /// before it opened, never a dump of its own. An SMF dump is SEVERAL
@@ -393,6 +413,10 @@ const Root = enum {
     smf_track,
     it_dump,
     passthrough,
+    /// A relation form at the top level. A relation is a position VALUE:
+    /// there is no slot for it there, and passing it through as a pacer
+    /// root would hand an exporter a form no vocabulary declares.
+    relation,
 };
 
 /// One inline dump, as the partition found it: the anchor it follows,
@@ -418,6 +442,7 @@ const Partition = struct {
     cues: std.ArrayList(NodeIndex) = .empty,
     lanes: std.ArrayList(NodeIndex) = .empty,
     phrases: std.ArrayList(NodeIndex) = .empty,
+    places: std.ArrayList(NodeIndex) = .empty,
     passthrough: std.ArrayList(NodeIndex) = .empty,
     /// How many inline dumps paired with each anchor, by position.
     dumps_per_anchor: std.ArrayList(u32) = .empty,
@@ -435,6 +460,7 @@ const Partition = struct {
         self.cues.deinit(gpa);
         self.lanes.deinit(gpa);
         self.phrases.deinit(gpa);
+        self.places.deinit(gpa);
         self.passthrough.deinit(gpa);
         self.dumps_per_anchor.deinit(gpa);
         self.dumps.deinit(gpa);
@@ -473,8 +499,36 @@ const Partition = struct {
     }
 };
 
-/// Head text to `Root`, for the eight heads plan 02 declares. Everything
-/// else at the top level is pacer's and passes through.
+/// One `(section …)` as read, before anything is settled: the form's two
+/// edges as `Relations` takes them, and what only the document keeps.
+const SectionRead = struct {
+    def: Relations.SectionDef,
+    /// `:until` when it is a literal — kept on the document as written.
+    until_lit: ?Pos.Literal = null,
+    /// The `:dur` node when the start is a relation: measured, and said
+    /// when it will not measure, once that start has settled.
+    dur_node: ?NodeIndex = null,
+    /// The form lacks something a landmark needs, and is dropped whatever
+    /// settles. Its own complaint has been made.
+    dropped: bool = true,
+};
+
+/// One `(cue …)` as read, the same way.
+const CueRead = struct {
+    /// The label a host shows; `def.id` is the name a relation lands on.
+    name: []const u8,
+    id: ?[]const u8,
+    def: Relations.CueDef,
+    dropped: bool = true,
+};
+
+/// One position edge of a landmark as read: what `Relations` is given, and
+/// the literal when it was one.
+const EdgeRead = struct { def: Relations.Definition, lit: ?Pos.Literal = null };
+
+/// Head text to `Root`, for the nine roots plan 02 and Tide slice 3
+/// declare. The three relation heads are refused (`Root.relation`);
+/// everything else at the top level is pacer's and passes through.
 const root_heads = [_]struct { []const u8, Root }{
     .{ "timeline", .timeline },
     .{ "anchor", .anchor },
@@ -484,6 +538,7 @@ const root_heads = [_]struct { []const u8, Root }{
     .{ "cue", .cue },
     .{ "lane", .lane },
     .{ "phrase", .phrase },
+    .{ "place", .place },
 };
 
 const Ctx = struct {
@@ -515,6 +570,11 @@ const Ctx = struct {
     /// rule). Marked where the literal is MET, before any refusal is
     /// decided: authored intent, per `Doc.wrote_frames`'s own rule.
     wrote_frames: bool = false,
+
+    /// The document's settled landmarks, from `settleLandmarks` until the
+    /// end of the walk: what a relation written on a lane's content is
+    /// landed against.
+    tables: ?*const Relations.Tables = null,
 
     /// The CONDUCTOR's tables and where its material ends, copied into
     /// the document's arena out of the tier or the verified bytes the
@@ -573,6 +633,7 @@ const Ctx = struct {
         if (ns) |n| {
             if (!std.mem.eql(u8, n, "tempura")) return .passthrough;
         }
+        if (Doc.Edge.ofHead(hdr.head) != null) return .relation;
         for (root_heads) |entry| {
             if (std.mem.eql(u8, hdr.head, entry[0])) return entry[1];
         }
@@ -600,6 +661,14 @@ const Ctx = struct {
                 .cue => try p.cues.append(self.gpa, idx),
                 .lane => try p.lanes.append(self.gpa, idx),
                 .phrase => try p.phrases.append(self.gpa, idx),
+                .place => try p.places.append(self.gpa, idx),
+                .relation => try self.emit(
+                    .relation_invalid,
+                    self.tree.spanOf(idx),
+                    "a relation is a position written inside a form, as in " ++
+                        "(section :at (start close)), and is never a document root",
+                    .{},
+                ),
                 .passthrough => try p.passthrough.append(self.gpa, idx),
                 .smf_dump, .it_dump => {
                     const kind: Doc.AnchorKind = if (what == .smf_dump) .smf else .it;
@@ -742,10 +811,22 @@ const Ctx = struct {
         self.setMap(provisional.intoMap());
         defer self.dropMap();
 
-        doc.sections = try self.readSections(roots.sections.items);
-        doc.cues = try self.readCues(roots.cues.items);
+        // ---- the landmarks, then everything that lands on them ----
+        //
+        // Read as definitions first, settled together afterwards: the one
+        // resolution of the document, after the last landmark is declared
+        // so a forward reference is no special case.
+        const sections = try self.readSections(roots.sections.items);
+        defer self.gpa.free(sections);
+        const cues = try self.readCues(roots.cues.items);
+        defer self.gpa.free(cues);
+        var settled = try self.settleLandmarks(&doc, sections, cues);
+        defer settled.deinit();
+        self.tables = &settled.tables;
+
         doc.phrases = try self.readPhrases(roots.phrases.items);
         doc.lanes = try self.readLanes(roots.lanes.items, &doc);
+        doc.places = try self.readPlaces(forest, roots.places.items);
         doc.passthrough = try self.readPassthrough(roots.passthrough.items);
         if (roots.timelines.items.len > 0) try self.readLength(&doc, roots.timelines.items[0]);
         // The derived half of the frame state, once every literal has
@@ -753,10 +834,22 @@ const Ctx = struct {
         doc.wrote_frames = self.wrote_frames;
 
         // ---- the relations that need the whole document ----
-        try checks.clipPlacement(self.diags, &doc);
-        try checks.laneNames(self.diags, &doc);
-        try checks.sceneNames(self.diags, &doc);
+        try self.finishChecks(&doc);
         return doc;
+    }
+
+    /// The rules that read the finished value rather than the tree, in
+    /// the order the plan lists them. A placement's binds take the
+    /// outputs the mirrored pacer manifest advertises, never a list
+    /// hardcoded here.
+    fn finishChecks(self: *Ctx, doc: *const Doc.Doc) Error!void {
+        try checks.clipPlacement(self.diags, doc);
+        try checks.laneNames(self.diags, doc);
+        try checks.sceneNames(self.diags, doc);
+        try checks.placeBindings(self.diags, doc, .{
+            .packet = Schema.pacer_trigger_outputs.packet,
+            .age = Schema.pacer_trigger_outputs.age,
+        });
     }
 
     /// The final map: the authored `:length`, or plan 02's default — the
@@ -1252,42 +1345,186 @@ const Ctx = struct {
 
     // ---- sections and cues --------------------------------------------
 
-    fn readSections(self: *Ctx, forms: []const NodeIndex) Error![]Doc.Section {
-        var out: std.ArrayList(Doc.Section) = .empty;
+    /// Every `(section …)`, read but not settled: what its two edges are
+    /// written as, for `settleLandmarks`.
+    fn readSections(self: *Ctx, forms: []const NodeIndex) Error![]SectionRead {
+        var out: std.ArrayList(SectionRead) = .empty;
+        errdefer out.deinit(self.gpa);
         for (forms) |form| {
-            const children = self.tree.formHeader(form).children;
-            const span = self.tree.spanOf(form);
+            if (try self.readSection(form)) |read| try out.append(self.gpa, read);
+        }
+        return out.toOwnedSlice(self.gpa);
+    }
 
-            const name_node = kvNode(self.tree, children, "name") orelse continue;
-            const at_node = kvNode(self.tree, children, "at") orelse continue;
-            const dur_node = kvNode(self.tree, children, "dur") orelse continue;
-            const at = (try self.resolve(at_node)) orelse continue;
-            const dur = (try self.duration(dur_node, at)) orelse continue;
+    /// One `(section …)`. A literal `:at` resolves here, as it always
+    /// has, and so does a LITERAL start's `:dur`; a relation is only read,
+    /// for `settleLandmarks`. Whatever cannot be read leaves the form
+    /// `dropped`, its complaint made — by the manifest or by the reader —
+    /// and it still names a landmark, so a relation waiting on it is told
+    /// that it never settled.
+    fn readSection(self: *Ctx, form: NodeIndex) Error!?SectionRead {
+        const tree = self.tree;
+        const children = tree.formHeader(form).children;
+        const name_node = kvNode(tree, children, "name") orelse return null;
+        const at_node = kvNode(tree, children, "at") orelse return null;
+        const dur_node = kvNode(tree, children, "dur");
+        const until_node = kvNode(tree, children, "until");
+        const name = try self.symbol(name_node);
+        var read: SectionRead = .{ .def = .{
+            .name = name,
+            .span = diagSpan(tree, form),
+            .start = .refused,
+            .end = .refused,
+        } };
+        // The manifest's exclusive group: exactly one of the two.
+        if (dur_node == null and until_node == null) return read;
 
+        const start = (try self.readEdge(at_node)) orelse return read;
+        read.def.start = start.def;
+        if (dur_node) |node| {
+            read.def.end = .{ .dur = (try self.readDur(node, start)) orelse return read };
+        } else {
+            const end = (try self.readEdge(until_node.?)) orelse return read;
+            read.def.end = end.def;
+            read.until_lit = end.lit;
+        }
+        read.dropped = false;
+        return read;
+    }
+
+    /// A section's `:dur` with its start read. A literal start measures it
+    /// here and now, as it always has; a relation's is measured once the
+    /// relation has settled (`keepSections`), so this only keeps the
+    /// literal until then.
+    fn readDur(self: *Ctx, node: NodeIndex, start: EdgeRead) Error!?Relations.Duration {
+        const lit = literalOf(self.tree, node) orelse {
+            _ = try self.duration(node, 0);
+            return null;
+        };
+        var dur: Relations.Duration = .{ .lit = lit, .ticks = null };
+        if (start.def == .tick) {
+            dur.ticks = (try self.duration(node, start.def.tick.at)) orelse return null;
+        }
+        return dur;
+    }
+
+    /// Every `(cue …)`, read but not settled, the way sections are.
+    fn readCues(self: *Ctx, forms: []const NodeIndex) Error![]CueRead {
+        var out: std.ArrayList(CueRead) = .empty;
+        errdefer out.deinit(self.gpa);
+        for (forms) |form| {
+            if (try self.readCue(form)) |read| try out.append(self.gpa, read);
+        }
+        return out.toOwnedSlice(self.gpa);
+    }
+
+    /// One `(cue …)`: its label, the `:id` a relation lands on when it has
+    /// one, and its position.
+    fn readCue(self: *Ctx, form: NodeIndex) Error!?CueRead {
+        const tree = self.tree;
+        const children = tree.formHeader(form).children;
+        const name_node = kvNode(tree, children, "name") orelse return null;
+        const at_node = kvNode(tree, children, "at") orelse return null;
+        var read: CueRead = .{
+            .name = try self.text(name_node),
+            .id = null,
+            .def = .{ .id = null, .span = diagSpan(tree, form), .at = .refused },
+        };
+        if (kvNode(tree, children, "id")) |node| {
+            // An `:id` is a symbol. Anything else — the manifest has said
+            // what — names nothing.
+            read.id = try self.symbol(node);
+            if (read.id.?.len == 0) read.id = null;
+            read.def.id = read.id;
+        }
+        read.def.at = ((try self.readEdge(at_node)) orelse return read).def;
+        read.dropped = false;
+        return read;
+    }
+
+    /// The one resolution of the document: every landmark's definition
+    /// handed to `Relations.resolve` TOGETHER, so nothing depends on the
+    /// order they were declared in, and what could not settle is said
+    /// there. What settled goes on the document. The result is the
+    /// walk's to keep until its end: the lanes land on its tables.
+    fn settleLandmarks(
+        self: *Ctx,
+        doc: *Doc.Doc,
+        sections: []const SectionRead,
+        cues: []const CueRead,
+    ) Error!Relations.Result {
+        const sec_defs = try self.gpa.alloc(Relations.SectionDef, sections.len);
+        defer self.gpa.free(sec_defs);
+        for (sections, sec_defs) |read, *def| def.* = read.def;
+        const cue_defs = try self.gpa.alloc(Relations.CueDef, cues.len);
+        defer self.gpa.free(cue_defs);
+        for (cues, cue_defs) |read, *def| def.* = read.def;
+
+        var settled = try Relations.resolve(self.gpa, &self.map, .{
+            .sections = sec_defs,
+            .cues = cue_defs,
+        }, self.diags);
+        errdefer settled.deinit();
+        doc.sections = try self.keepSections(sections, settled.tables.sections);
+        doc.cues = try self.keepCues(cues, settled.tables.cues);
+        return settled;
+    }
+
+    /// The sections that settled, as the document keeps them. A start
+    /// that did not settle takes its section with it — the resolver has
+    /// said why, or the manifest has — and so does an end, with one
+    /// exception: a section that closed before it opens stays, empty.
+    fn keepSections(
+        self: *Ctx,
+        reads: []const SectionRead,
+        marks: []const Relations.SectionMark,
+    ) Error![]Doc.Section {
+        var out: std.ArrayList(Doc.Section) = .empty;
+        errdefer out.deinit(self.arena);
+        for (reads, marks) |read, mark| {
+            if (read.dropped or !mark.start.resolved()) continue;
+            if (read.dur_node) |node| {
+                // A relation's `:dur`, measured now the start is a tick —
+                // through the reader every `:dur` goes through, so an
+                // unmeasurable one makes the same complaint here.
+                _ = (try self.duration(node, mark.start.tick)) orelse continue;
+            }
+            const empty = mark.end.failure != null;
+            if (empty and mark.end.failure != .reversed) continue;
             try out.append(self.arena, .{
-                .name = try self.symbol(name_node),
-                .at = at,
-                .dur = dur,
-                .span = .{ .start = span.start, .end = span.end },
+                .name = read.def.name,
+                .at = mark.start.tick,
+                .dur = if (empty) 0 else mark.end.tick - mark.start.tick,
+                .at_rel = switch (read.def.start) {
+                    .rel => |rel| rel,
+                    else => null,
+                },
+                .until = untilOf(read),
+                .span = read.def.span,
             });
         }
         return out.toOwnedSlice(self.arena);
     }
 
-    fn readCues(self: *Ctx, forms: []const NodeIndex) Error![]Doc.Cue {
+    /// The cues that settled, as the document keeps them.
+    fn keepCues(
+        self: *Ctx,
+        reads: []const CueRead,
+        marks: []const Relations.CueMark,
+    ) Error![]Doc.Cue {
         var out: std.ArrayList(Doc.Cue) = .empty;
-        for (forms) |form| {
-            const children = self.tree.formHeader(form).children;
-            const span = self.tree.spanOf(form);
-
-            const name_node = kvNode(self.tree, children, "name") orelse continue;
-            const at_node = kvNode(self.tree, children, "at") orelse continue;
-            const at = (try self.resolve(at_node)) orelse continue;
-
+        errdefer out.deinit(self.arena);
+        for (reads, marks) |read, mark| {
+            if (read.dropped or !mark.at.resolved()) continue;
             try out.append(self.arena, .{
-                .name = try self.text(name_node),
-                .at = at,
-                .span = .{ .start = span.start, .end = span.end },
+                .name = read.name,
+                .at = mark.at.tick,
+                .id = read.id,
+                .at_rel = switch (read.def.at) {
+                    .rel => |rel| rel,
+                    else => null,
+                },
+                .span = read.def.span,
             });
         }
         return out.toOwnedSlice(self.arena);
@@ -1346,9 +1583,9 @@ const Ctx = struct {
                 lane.query_src = try self.slice(node);
             },
             .formula => if (kvNode(tree, children, "expr")) |node| {
-                lane.expr_src = try self.slice(node);
+                try self.readExpr(node, in_phrase, &lane);
             },
-            .notes => {},
+            .notes, .events => {},
         }
 
         // ---- the binding ----
@@ -1362,21 +1599,295 @@ const Ctx = struct {
         if (kind == .curve and from == null) lane.cc = ccAddress(tree, children);
 
         // ---- the children ----
-        const content = try self.laneContent(children, in_phrase);
-        if (content.forms > 0 and from != null and !in_phrase) {
-            try self.emit(
-                .bound_lane_has_content,
-                span,
-                "this lane reads its content from an anchor, and content has one home",
-                .{},
-            );
-        }
+        const content = try self.laneContent(children, in_phrase, kind);
+        try self.checkBoundContent(content.forms, from, in_phrase, span);
         lane.notes = content.notes;
         lane.keyframes = content.keyframes;
         lane.clips = content.clips;
+        lane.events = content.events;
+        try self.checkEventsHome(in_phrase, kind, span, name);
 
         try checks.noteOverlap(self.diags, &lane);
         return lane;
+    }
+
+    /// A lane that reads its content from an anchor has no content here
+    /// (`bound_lane_has_content`), a phrase's lanes included.
+    fn checkBoundContent(
+        self: *Ctx,
+        forms: usize,
+        from: ?NodeIndex,
+        in_phrase: bool,
+        span: Ast.Span,
+    ) Error!void {
+        if (forms == 0 or from == null or in_phrase) return;
+        try self.emit(
+            .bound_lane_has_content,
+            span,
+            "this lane reads its content from an anchor, and content has one home",
+            .{},
+        );
+    }
+
+    /// An events lane writes through the target a placement binds it to;
+    /// at the timeline's root it has none (`events_lane_unplaced`).
+    fn checkEventsHome(
+        self: *Ctx,
+        in_phrase: bool,
+        kind: Doc.LaneKind,
+        span: Ast.Span,
+        name: []const u8,
+    ) Error!void {
+        if (in_phrase or kind != .events) return;
+        try self.emit(
+            .events_lane_unplaced,
+            span,
+            "the events lane '{s}' is at the timeline's root; point events write through " ++
+                "the target a (place …) binds them to, so this lane writes nothing",
+            .{name},
+        );
+    }
+
+    // ---- origins: landmarks named inside a formula lane's :expr --------
+    //
+    // `:expr` is a walk-opaque SLOT: SJON's validator and lowering pass
+    // never descend into it, so the tree reports every nested form
+    // exactly as written (head, namespace, children order) and SJON
+    // resolves no cross-reference there. That makes reading an origin
+    // this loader's job, and makes a dangling name this loader's to say
+    // (`reference_dangling`) rather than SJON's `not_cross_ref`.
+
+    /// A formula lane's `:expr`: the expression's verbatim text and where
+    /// it sits in the document, then the origins it names, in the order
+    /// the forms appear in it, each already landed on the settled
+    /// landmarks. A form that does not read, whose landmark is dangling, or
+    /// whose window does not open is dropped with its own diagnostic, and
+    /// `origins_dropped` then says the expression still carries a form.
+    fn readExpr(self: *Ctx, expr: NodeIndex, in_phrase: bool, lane: *Doc.Lane) Error!void {
+        lane.expr_span = diagSpan(self.tree, expr);
+        lane.expr_src = try self.slice(expr);
+
+        var forms: std.ArrayList(NodeIndex) = .empty;
+        defer forms.deinit(self.gpa);
+        try self.collectOriginForms(&forms, expr);
+
+        var out: std.ArrayList(Doc.Origin) = .empty;
+        errdefer out.deinit(self.arena);
+        for (forms.items) |form| {
+            if (try self.readOrigin(form, in_phrase)) |origin| {
+                try out.append(self.arena, origin);
+            }
+        }
+        lane.origins_dropped = out.items.len != forms.items.len;
+        lane.origins = try out.toOwnedSlice(self.arena);
+    }
+
+    /// The `(since …)` / `(progress …)` forms anywhere in an expression,
+    /// in pre-order — the order the expression reads. Iterative: an
+    /// explicit stack, so an arbitrarily deep expression costs heap and
+    /// never call frames. An origin form's interior is not walked: its
+    /// arguments are relations, never another origin.
+    fn collectOriginForms(
+        self: *Ctx,
+        out: *std.ArrayList(NodeIndex),
+        expr: NodeIndex,
+    ) Error!void {
+        const tree = self.tree;
+        var stack: std.ArrayList(NodeIndex) = .empty;
+        defer stack.deinit(self.gpa);
+        try stack.append(self.gpa, expr);
+        while (stack.pop()) |node| {
+            switch (tree.tagOf(node)) {
+                .form => {
+                    const hdr = tree.formHeader(node);
+                    if (nsIs(hdr.namespace, "tempura") and originKind(hdr.head) != null) {
+                        try out.append(self.gpa, node);
+                        continue;
+                    }
+                    var i = hdr.children.len;
+                    while (i > 0) {
+                        i -= 1;
+                        try self.pushExprNode(&stack, hdr.children[i]);
+                    }
+                },
+                // A keyword argument's value and a vector element are
+                // expression nodes too: `(foo :bar (since …))` and
+                // `(foo [(since …)])` name what a bare child does.
+                .kvpair => try self.pushExprNode(&stack, tree.kvpairHeader(node).value),
+                .vector => {
+                    const elems = tree.vectorElements(node);
+                    var i = elems.len;
+                    while (i > 0) {
+                        i -= 1;
+                        try self.pushExprNode(&stack, elems[i]);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    /// One node on the walk's stack.
+    fn pushExprNode(
+        self: *Ctx,
+        stack: *std.ArrayList(NodeIndex),
+        node: NodeIndex,
+    ) Error!void {
+        try stack.append(self.gpa, node);
+    }
+
+    /// One origin form, parsed and landed; null with its diagnostic when
+    /// it does not read or cannot land.
+    fn readOrigin(self: *Ctx, form: NodeIndex, in_phrase: bool) Error!?Doc.Origin {
+        const tree = self.tree;
+        const hdr = tree.formHeader(form);
+        const span = diagSpan(tree, form);
+        const kind = originKind(hdr.head) orelse return null;
+        return switch (kind) {
+            .since => self.readSince(hdr.children, span, in_phrase),
+            .progress => self.readProgress(hdr.children, span, in_phrase),
+        };
+    }
+
+    /// `(since <relation>)`.
+    fn readSince(
+        self: *Ctx,
+        children: []const NodeIndex,
+        span: Diag.Span,
+        in_phrase: bool,
+    ) Error!?Doc.Origin {
+        if (children.len != 1 or self.tree.tagOf(children[0]) != .form) {
+            return self.refuseOrigin(span, .since);
+        }
+        const rel = (try self.readRelation(children[0], in_phrase)) orelse return null;
+        if (!try self.originDeclared(rel)) return null;
+        const landed = (try Relations.land(
+            self.gpa,
+            self.tables.?,
+            &self.map,
+            rel,
+            self.diags,
+        )) orelse return null;
+        return .{ .kind = .since, .span = span, .from = rel, .from_tick = landed.tick };
+    }
+
+    /// `(progress <relation> <relation> :outside clamp|extend)`.
+    fn readProgress(
+        self: *Ctx,
+        children: []const NodeIndex,
+        span: Diag.Span,
+        in_phrase: bool,
+    ) Error!?Doc.Origin {
+        const tree = self.tree;
+        if (children.len != 3) return self.refuseOrigin(span, .progress);
+        if (tree.tagOf(children[0]) != .form or tree.tagOf(children[1]) != .form)
+            return self.refuseOrigin(span, .progress);
+        if (tree.tagOf(children[2]) != .kvpair) return self.refuseOrigin(span, .progress);
+        const kw = tree.kvpairHeader(children[2]);
+        if (!std.mem.eql(u8, kw.key, "outside")) return self.refuseOrigin(span, .progress);
+        if (tree.tagOf(kw.value) != .symbol) return self.refuseOrigin(span, .progress);
+        const outside = std.meta.stringToEnum(
+            Doc.Origin.Outside,
+            tree.symbolText(kw.value),
+        ) orelse return self.refuseOrigin(span, .progress);
+
+        const from = (try self.readRelation(children[0], in_phrase)) orelse return null;
+        const until = (try self.readRelation(children[1], in_phrase)) orelse return null;
+        // Each name is checked before either lands, so a dangling end is
+        // this loader's diagnostic and `land` is never asked to answer a
+        // name no form declares in silence.
+        if (!try self.originDeclared(from)) return null;
+        if (!try self.originDeclared(until)) return null;
+        const first = (try Relations.land(
+            self.gpa,
+            self.tables.?,
+            &self.map,
+            from,
+            self.diags,
+        )) orelse return null;
+        const last = (try Relations.land(
+            self.gpa,
+            self.tables.?,
+            &self.map,
+            until,
+            self.diags,
+        )) orelse return null;
+        if (last.tick <= first.tick) {
+            try self.diags.add(
+                .origin_span,
+                .err,
+                span,
+                "progress needs a window that opens before it closes",
+                .{},
+            );
+            return null;
+        }
+        return .{
+            .kind = .progress,
+            .span = span,
+            .from = from,
+            .until = until,
+            .outside = outside,
+            .from_tick = first.tick,
+            .until_tick = last.tick,
+        };
+    }
+
+    /// `origin_invalid` at an origin form that is not one.
+    fn refuseOrigin(
+        self: *Ctx,
+        span: Diag.Span,
+        kind: Doc.Origin.Kind,
+    ) Error!?Doc.Origin {
+        switch (kind) {
+            .since => try self.diags.add(
+                .origin_invalid,
+                .err,
+                span,
+                "a since origin is exactly one relation, as in (since (start chorus))",
+                .{},
+            ),
+            .progress => try self.diags.add(
+                .origin_invalid,
+                .err,
+                span,
+                "a progress origin is two relations and one :outside of clamp or extend, " ++
+                    "as in (progress (start close) (end close) :outside clamp)",
+                .{},
+            ),
+        }
+        return null;
+    }
+
+    /// Whether the settled landmark tables declare the landmark an origin
+    /// names. SJON resolves no cross-reference inside a walk-opaque
+    /// `:expr`, so a name nothing declares is said here, at the target
+    /// token — the slot a position relation's `not_cross_ref` would have
+    /// pointed at.
+    fn originDeclared(self: *Ctx, rel: Doc.Relation) Error!bool {
+        const declared = if (rel.edge == .at_cue)
+            self.tables.?.cue(rel.target) != null
+        else
+            self.tables.?.section(rel.target) != null;
+        if (declared) return true;
+        if (rel.edge == .at_cue) {
+            try self.diags.add(
+                .reference_dangling,
+                .err,
+                rel.target_span,
+                "names {s}, which no cue declares",
+                .{rel.target},
+            );
+        } else {
+            try self.diags.add(
+                .reference_dangling,
+                .err,
+                rel.target_span,
+                "names {s}, which no section declares",
+                .{rel.target},
+            );
+        }
+        return false;
     }
 
     /// A lane's `:from` as its binding, or null with the reason said: a
@@ -1443,24 +1954,54 @@ const Ctx = struct {
         notes: []Doc.Note,
         keyframes: []Doc.Keyframe,
         clips: []Doc.Clip,
+        events: []Doc.Event,
         forms: usize,
     };
 
-    fn laneContent(self: *Ctx, children: []const NodeIndex, in_phrase: bool) Error!LaneContent {
+    /// What a lane's child forms hold, and whether any disagreed with the
+    /// lane's `:kind` (`lane_children_mixed`). An `events` lane holds only
+    /// `(event …)` children and no other kind holds one — a rule the
+    /// manifest cannot state, because it types every child one at a time
+    /// without knowing its siblings. The FIRST offending child is named,
+    /// once: a lane with three wrong children is one diagnosis.
+    fn laneContent(
+        self: *Ctx,
+        children: []const NodeIndex,
+        in_phrase: bool,
+        kind: Doc.LaneKind,
+    ) Error!LaneContent {
         const tree = self.tree;
         var notes: std.ArrayList(Doc.Note) = .empty;
         var keyframes: std.ArrayList(Doc.Keyframe) = .empty;
         var clips: std.ArrayList(Doc.Clip) = .empty;
+        var events: std.ArrayList(Doc.Event) = .empty;
         var forms: usize = 0;
+        var mixed_said = false;
         for (children) |child| {
             if (tree.tagOf(child) != .form) continue;
             const head = tree.formHeader(child).head;
             forms += 1;
-            if (std.mem.eql(u8, head, "note")) {
-                if (try self.readNote(child)) |n| try notes.append(self.arena, n);
+            if (std.mem.eql(u8, head, "event")) {
+                if (!mixed_said and kind != .events) {
+                    mixed_said = true;
+                    try self.emit(
+                        .lane_children_mixed,
+                        tree.spanOf(child),
+                        "an event is content only an events lane holds, and this is a {t} lane",
+                        .{kind},
+                    );
+                }
+                if (try self.readEvent(child, in_phrase)) |e| try events.append(self.arena, e);
+            } else if (std.mem.eql(u8, head, "note")) {
+                if (!mixed_said and kind == .events) mixed_said = try self.mixedChild(child, head);
+                if (try self.readNote(child, in_phrase)) |n| try notes.append(self.arena, n);
             } else if (std.mem.eql(u8, head, "keyframe")) {
-                if (try self.readKeyframe(child)) |k| try keyframes.append(self.arena, k);
+                if (!mixed_said and kind == .events) mixed_said = try self.mixedChild(child, head);
+                if (try self.readKeyframe(child, in_phrase)) |k| {
+                    try keyframes.append(self.arena, k);
+                }
             } else if (std.mem.eql(u8, head, "clip")) {
+                if (!mixed_said and kind == .events) mixed_said = try self.mixedChild(child, head);
                 if (in_phrase) {
                     try self.emit(
                         .clip_nested,
@@ -1469,7 +2010,7 @@ const Ctx = struct {
                             "a clip inside one would nest a phrase in a phrase",
                         .{},
                     );
-                } else if (try self.readClip(child)) |c| {
+                } else if (try self.readClip(child, in_phrase)) |c| {
                     try clips.append(self.arena, c);
                 }
             }
@@ -1478,8 +2019,21 @@ const Ctx = struct {
             .notes = try notes.toOwnedSlice(self.arena),
             .keyframes = try keyframes.toOwnedSlice(self.arena),
             .clips = try clips.toOwnedSlice(self.arena),
+            .events = try events.toOwnedSlice(self.arena),
             .forms = forms,
         };
+    }
+
+    /// `lane_children_mixed` for a non-event child of an `events` lane.
+    /// Answers true, so the caller's one-per-lane latch is set.
+    fn mixedChild(self: *Ctx, child: NodeIndex, head: []const u8) Error!bool {
+        try self.emit(
+            .lane_children_mixed,
+            self.tree.spanOf(child),
+            "an events lane holds only (event …) children, and this one is a {s}",
+            .{head},
+        );
+        return true;
     }
 
     /// The address keys against the anchor's KIND (plan 02,
@@ -1680,7 +2234,9 @@ const Ctx = struct {
         return set;
     }
 
-    fn readNote(self: *Ctx, form: NodeIndex) Error!?Doc.Note {
+    /// `in_phrase` is `readLane`'s: inside a phrase a `:at` may not be a
+    /// relation, and `readPosition` says so.
+    fn readNote(self: *Ctx, form: NodeIndex, in_phrase: bool) Error!?Doc.Note {
         const tree = self.tree;
         const children = tree.formHeader(form).children;
         const span = tree.spanOf(form);
@@ -1688,12 +2244,14 @@ const Ctx = struct {
         const at_node = kvNode(tree, children, "at") orelse return null;
         const dur_node = kvNode(tree, children, "dur") orelse return null;
         const key_node = kvNode(tree, children, "key") orelse return null;
-        const at = (try self.resolve(at_node)) orelse return null;
+        const placed = (try self.readPosition(at_node, in_phrase)) orelse return null;
+        const at = placed.at;
         const dur = (try self.duration(dur_node, at)) orelse return null;
         const key = (try self.noteKey(key_node)) orelse return null;
 
         return .{
             .at = at,
+            .at_rel = placed.rel,
             .dur = dur,
             .key = key,
             .vel = if (kvNode(
@@ -1715,13 +2273,13 @@ const Ctx = struct {
         };
     }
 
-    fn readKeyframe(self: *Ctx, form: NodeIndex) Error!?Doc.Keyframe {
+    fn readKeyframe(self: *Ctx, form: NodeIndex, in_phrase: bool) Error!?Doc.Keyframe {
         const tree = self.tree;
         const children = tree.formHeader(form).children;
         const span = tree.spanOf(form);
 
         const at_node = kvNode(tree, children, "at") orelse return null;
-        const at = (try self.resolve(at_node)) orelse return null;
+        const placed = (try self.readPosition(at_node, in_phrase)) orelse return null;
 
         // Each component through `narrow.f32OrZero`: the manifest's
         // `:repr f32` refuses a value f32 cannot hold (`1e39`, or `1e999`,
@@ -1742,7 +2300,8 @@ const Ctx = struct {
             }
         }
         return .{
-            .at = at,
+            .at = placed.at,
+            .at_rel = placed.rel,
             .value = value,
             .ncomp = ncomp,
             .ease_src = if (kvNode(tree, children, "ease")) |n| try self.slice(n) else default_ease,
@@ -1750,14 +2309,18 @@ const Ctx = struct {
         };
     }
 
-    fn readClip(self: *Ctx, form: NodeIndex) Error!?Doc.Clip {
+    /// A clip on the timeline. Inside a phrase there are none to read —
+    /// `laneContent` says `clip_nested` instead — so `in_phrase` is false
+    /// by construction and the `:at` may be a relation.
+    fn readClip(self: *Ctx, form: NodeIndex, in_phrase: bool) Error!?Doc.Clip {
         const tree = self.tree;
         const children = tree.formHeader(form).children;
         const span = tree.spanOf(form);
 
         const at_node = kvNode(tree, children, "at") orelse return null;
         const phrase_node = kvNode(tree, children, "phrase") orelse return null;
-        const at = (try self.resolve(at_node)) orelse return null;
+        const placed = (try self.readPosition(at_node, in_phrase)) orelse return null;
+        const at = placed.at;
 
         // `:offset` is a position INTO the phrase and `:length` the
         // window measured from it, so both are durations and both are
@@ -1775,6 +2338,7 @@ const Ctx = struct {
 
         return .{
             .at = at,
+            .at_rel = placed.rel,
             .phrase = try self.symbol(phrase_node),
             .repeat = if (kvNode(
                 tree,
@@ -1789,6 +2353,142 @@ const Ctx = struct {
                 "transpose",
             )) |n| narrow.orZero(i8, readNumber(tree, n)) else default_transpose,
             .span = .{ .start = span.start, .end = span.end },
+        };
+    }
+
+    /// A point event. `in_phrase` is `readLane`'s: inside a phrase a
+    /// `:at` may not be a relation (`relation_invalid`).
+    fn readEvent(self: *Ctx, form: NodeIndex, in_phrase: bool) Error!?Doc.Event {
+        const tree = self.tree;
+        const children = tree.formHeader(form).children;
+        const span = tree.spanOf(form);
+        const at_node = kvNode(tree, children, "at") orelse return null;
+        const placed = (try self.readPosition(at_node, in_phrase)) orelse return null;
+        return .{
+            .at = placed.at,
+            .at_rel = placed.rel,
+            .span = .{ .start = span.start, .end = span.end },
+        };
+    }
+
+    // ---- placements ---------------------------------------------------
+
+    /// One `(place …)` per root, in document order, each with the number of
+    /// `(lane …)` roots the forest put before it — how the exporter
+    /// interleaves writers. The forest is walked rather than the forms
+    /// list alone because `lane_offset` is a fact about the roots between
+    /// them.
+    fn readPlaces(
+        self: *Ctx,
+        forest: []const NodeIndex,
+        forms: []const NodeIndex,
+    ) Error![]Doc.Place {
+        var out: std.ArrayList(Doc.Place) = .empty;
+        var lanes_before: u32 = 0;
+        var next: usize = 0;
+        for (forest) |idx| {
+            const what = self.classify(idx) orelse continue;
+            switch (what) {
+                .lane => lanes_before += 1,
+                .place => {
+                    if (next >= forms.len) continue;
+                    if (try self.readPlace(forms[next], lanes_before)) |p| {
+                        try out.append(self.arena, p);
+                    }
+                    next += 1;
+                },
+                else => {},
+            }
+        }
+        // Total: a form the partition saw and the walk did not (it cannot
+        // happen) is still read, at the lane count the forest ended with.
+        while (next < forms.len) : (next += 1) {
+            if (try self.readPlace(forms[next], lanes_before)) |p| {
+                try out.append(self.arena, p);
+            }
+        }
+        return out.toOwnedSlice(self.arena);
+    }
+
+    /// One `(place …)`: the phrase, its landing, the repeat and its binds,
+    /// in document order. A form missing `:phrase` or a readable `:at`
+    /// places nothing and is dropped, as a clip is.
+    fn readPlace(self: *Ctx, form: NodeIndex, lane_offset: u32) Error!?Doc.Place {
+        const tree = self.tree;
+        const children = tree.formHeader(form).children;
+        const span = tree.spanOf(form);
+        const phrase_node = kvNode(tree, children, "phrase") orelse return null;
+        const at_node = kvNode(tree, children, "at") orelse return null;
+        const placed = (try self.readPosition(at_node, false)) orelse return null;
+
+        var binds: std.ArrayList(Doc.Bind) = .empty;
+        for (children) |child| {
+            if (tree.tagOf(child) != .form) continue;
+            if (!std.mem.eql(u8, tree.formHeader(child).head, "bind")) continue;
+            if (try self.readBind(child)) |b| try binds.append(self.arena, b);
+        }
+        return .{
+            .phrase = try self.symbol(phrase_node),
+            .at = placed.at,
+            .at_rel = placed.rel,
+            .repeat = if (kvNode(
+                tree,
+                children,
+                "repeat",
+            )) |n| narrow.orZero(u32, readNumber(tree, n)) else default_repeat,
+            .binds = try binds.toOwnedSlice(self.arena),
+            .lane_offset = lane_offset,
+            .span = .{ .start = span.start, .end = span.end },
+        };
+    }
+
+    /// One `(bind …)`. The two value spans are kept beside the form's, so
+    /// a check about an output or an idle points at the value rather than
+    /// at the whole bind.
+    fn readBind(self: *Ctx, form: NodeIndex) Error!?Doc.Bind {
+        const tree = self.tree;
+        const children = tree.formHeader(form).children;
+        const span = tree.spanOf(form);
+        const lane_node = kvNode(tree, children, "lane") orelse return null;
+        const target_node = kvNode(tree, children, "target") orelse return null;
+
+        var output: ?Doc.EventOutput = null;
+        var output_span: Diag.Span = .{ .start = 0, .end = 0 };
+        if (kvNode(tree, children, "output")) |n| {
+            output_span = diagSpan(tree, n);
+            if (tree.tagOf(n) == .symbol) {
+                output = std.meta.stringToEnum(Doc.EventOutput, tree.symbolText(n));
+            }
+        }
+
+        var idle: ?Doc.Idle = null;
+        var idle_span: Diag.Span = .{ .start = 0, .end = 0 };
+        if (kvNode(tree, children, "idle")) |n| {
+            idle_span = diagSpan(tree, n);
+            // A scalar or a 1-4 component vector, read exactly as a
+            // keyframe's value is: each component narrowed to f32, and a
+            // width past four cut (the manifest already refused it).
+            var value: [4]f32 = .{ 0, 0, 0, 0 };
+            var ncomp: u3 = 1;
+            if (tree.tagOf(n) == .vector) {
+                const elems = tree.vectorElements(n);
+                const count = @min(elems.len, 4);
+                ncomp = @intCast(@max(count, 1));
+                for (elems[0..count], 0..) |e, i| value[i] = narrow.f32OrZero(readNumber(tree, e));
+            } else {
+                value[0] = narrow.f32OrZero(readNumber(tree, n));
+            }
+            idle = .{ .value = value, .ncomp = ncomp };
+        }
+
+        return .{
+            .lane = try self.symbol(lane_node),
+            .target = try self.symbol(target_node),
+            .output = output,
+            .idle = idle,
+            .span = .{ .start = span.start, .end = span.end },
+            .output_span = output_span,
+            .idle_span = idle_span,
         };
     }
 
@@ -1867,6 +2567,104 @@ const Ctx = struct {
     }
 
     // ---- readers ------------------------------------------------------
+
+    /// A position SLOT as read: the tick, and the relation that placed it
+    /// when one did.
+    const Placed = struct { at: i64, rel: ?Doc.Relation = null };
+
+    /// A position slot — a literal through the working map, or a relation
+    /// landed on the settled landmarks. Null, the complaint made, when
+    /// either fails: a slot is dropped the same way whatever it was
+    /// written as.
+    fn readPosition(self: *Ctx, node: NodeIndex, in_phrase: bool) Error!?Placed {
+        if (self.tree.tagOf(node) != .form) {
+            const at = (try self.resolve(node)) orelse return null;
+            return .{ .at = at };
+        }
+        const rel = (try self.readRelation(node, in_phrase)) orelse return null;
+        // Every landmark has settled before the first lane is read.
+        const landed = try Relations.land(self.gpa, self.tables.?, &self.map, rel, self.diags);
+        const landing = landed orelse return null;
+        return .{ .at = landing.tick, .rel = rel };
+    }
+
+    /// One relation form — `(start close)`, `(end close -1b)`, `(at-cue
+    /// accent 0.25b)` — as a value; null with `relation_invalid` said.
+    ///
+    /// The manifest types each argument on its own and lets any NUMBER of
+    /// them through (`:positional` is one policy for every child of a
+    /// form), so the ARITY is asked here: a landmark's name, then at most
+    /// one offset, and no keyword. `in_phrase` marks a relation inside a
+    /// phrase's lane, where none may be written at all.
+    fn readRelation(self: *Ctx, form: NodeIndex, in_phrase: bool) Error!?Doc.Relation {
+        const tree = self.tree;
+        const hdr = tree.formHeader(form);
+        const span = tree.spanOf(form);
+        if (in_phrase) {
+            try self.emit(
+                .relation_invalid,
+                span,
+                "a phrase starts at its own tick 0 and is placed by a clip, so a relation has " ++
+                    "nothing to land on inside one; write it on the lane that places the phrase",
+                .{},
+            );
+            return null;
+        }
+        if (!nsIs(hdr.namespace, "tempura")) return self.refuseRelation(span);
+        const edge = Doc.Edge.ofHead(hdr.head) orelse return self.refuseRelation(span);
+
+        var args: [2]NodeIndex = undefined;
+        var nargs: usize = 0;
+        for (hdr.children) |child| {
+            if (nargs == args.len or tree.tagOf(child) == .kvpair) return self.refuseRelation(span);
+            args[nargs] = child;
+            nargs += 1;
+        }
+        if (nargs == 0 or tree.tagOf(args[0]) != .symbol) return self.refuseRelation(span);
+        const offset = if (nargs == 2) literalOf(tree, args[1]) orelse
+            return self.refuseRelation(span)
+        else
+            null;
+        const target = try self.symbol(args[0]);
+        if (target.len == 0) return self.refuseRelation(span);
+        if (offset) |off| {
+            if (off.unit == .f) self.wrote_frames = true;
+        }
+        return .{
+            .edge = edge,
+            .target = target,
+            .offset = offset,
+            .span = diagSpan(tree, form),
+            .target_span = diagSpan(tree, args[0]),
+            .offset_span = if (nargs == 2) diagSpan(tree, args[1]) else .{ .start = 0, .end = 0 },
+        };
+    }
+
+    /// `relation_invalid` at a form that is not a well-formed relation.
+    fn refuseRelation(self: *Ctx, span: Ast.Span) Error!?Doc.Relation {
+        try self.emit(
+            .relation_invalid,
+            span,
+            "a relation is one landmark and at most one offset, written (start close), " ++
+                "(end close -1b) or (at-cue accent 0.25b)",
+            .{},
+        );
+        return null;
+    }
+
+    /// One position edge of a landmark — a section's `:at`, its `:until`,
+    /// a cue's `:at` — as read: a literal resolved to its tick, or a
+    /// relation. Null, the complaint made, when neither reads.
+    fn readEdge(self: *Ctx, node: NodeIndex) Error!?EdgeRead {
+        if (self.tree.tagOf(node) == .form) {
+            const rel = (try self.readRelation(node, false)) orelse return null;
+            return .{ .def = .{ .rel = rel } };
+        }
+        const lit = literalOf(self.tree, node);
+        const at = (try self.resolve(node)) orelse return null;
+        const span = diagSpan(self.tree, node);
+        return .{ .def = .{ .tick = .{ .at = at, .span = span } }, .lit = lit };
+    }
 
     /// A position literal, resolved through the working map.
     fn resolve(self: *Ctx, node: NodeIndex) Error!?i64 {
@@ -2465,6 +3263,14 @@ fn nsIs(ns: ?[]const u8, want: []const u8) bool {
     return ns == null or std.mem.eql(u8, ns.?, want);
 }
 
+/// Which origin form a head names, or null for any other head — the
+/// origin reader's vocabulary, beside `Edge.ofHead` for relations.
+fn originKind(head: []const u8) ?Doc.Origin.Kind {
+    if (std.mem.eql(u8, head, "since")) return .since;
+    if (std.mem.eql(u8, head, "progress")) return .progress;
+    return null;
+}
+
 /// Find a kvpair child by key name. O(children), like pacer's.
 fn kvNode(tree: *const Ast.Tree, children: []const NodeIndex, key: []const u8) ?NodeIndex {
     for (children) |c| {
@@ -2482,6 +3288,22 @@ fn readNumber(tree: *const Ast.Tree, idx: NodeIndex) ?f64 {
         .number_i64 => @floatFromInt(tree.numberI64Of(idx)),
         .number_u64 => @floatFromInt(tree.numberU64Of(idx)),
         .number_with_unit => tree.numberWithUnitOf(idx).value,
+        else => null,
+    };
+}
+
+/// A tree span as the document's.
+fn diagSpan(tree: *const Ast.Tree, node: NodeIndex) Diag.Span {
+    const span = tree.spanOf(node);
+    return .{ .start = span.start, .end = span.end };
+}
+
+/// A section's `:until` as the document keeps it: the literal as it was
+/// written, or the relation. Null for a `:dur` section.
+fn untilOf(read: SectionRead) ?Doc.SectionEnd {
+    if (read.until_lit) |lit| return .{ .literal = lit };
+    return switch (read.def.end) {
+        .rel => |rel| .{ .relation = rel },
         else => null,
     };
 }
@@ -2968,6 +3790,503 @@ test "fromSjon: :from inside a phrase's lane is phrase_lane_bound" {
     , .phrase_lane_bound);
 }
 
+test "fromSjon: an events lane reads its points and a place reads its binds" {
+    const gpa = testing.allocator;
+    var res = try load(gpa, preamble ++
+        \\(lane :name shot :kind curve :target stageLook
+        \\  (keyframe :at 0b :value 0 :ease hold))
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events
+        \\    (event :at 0b)
+        \\    (event :at 4b))
+        \\  (lane :name return-home :kind curve
+        \\    (keyframe :at 0b :value 0 :ease hold)))
+        \\(place :phrase jump :at 16b :repeat 3
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+        \\  (bind :lane return-home :target recall))
+        \\(lane :name rest :kind curve :target calm
+        \\  (keyframe :at 0b :value 0))
+    , null);
+    defer res.deinit();
+    try expectSilence(&res);
+    const d = &res.doc;
+
+    // The events lane lives in the phrase, its points read through the
+    // same position reader a note's `:at` uses.
+    try testing.expectEqual(@as(usize, 1), d.phrases.len);
+    const launch = d.phrases[0].lanes[0];
+    try testing.expectEqual(Doc.LaneKind.events, launch.kind);
+    try testing.expectEqual(@as(usize, 2), launch.events.len);
+    try testing.expectEqual(@as(i64, 0), launch.events[0].at);
+    try testing.expectEqual(try beatTick(4), launch.events[1].at);
+    try testing.expect(launch.events[1].at_rel == null);
+
+    // The placement, its lane offset (one root lane precedes it) and its
+    // binds, in order.
+    try testing.expectEqual(@as(usize, 1), d.places.len);
+    const p = d.places[0];
+    try testing.expectEqualStrings("jump", p.phrase);
+    try testing.expectEqual(try beatTick(16), p.at);
+    try testing.expectEqual(@as(u32, 3), p.repeat);
+    try testing.expectEqual(@as(u32, 1), p.lane_offset);
+    try testing.expectEqual(@as(usize, 2), p.binds.len);
+    try testing.expectEqualStrings("launch", p.binds[0].lane);
+    try testing.expectEqualStrings("jumpPacket", p.binds[0].target);
+    try testing.expectEqual(Doc.EventOutput.packet, p.binds[0].output.?);
+    try testing.expectEqual(@as(u3, 4), p.binds[0].idle.?.ncomp);
+    try testing.expectEqual(@as(f32, -1), p.binds[0].idle.?.value[1]);
+    try testing.expectEqualStrings("return-home", p.binds[1].lane);
+    try testing.expectEqualStrings("recall", p.binds[1].target);
+    try testing.expect(p.binds[1].output == null);
+    try testing.expect(p.binds[1].idle == null);
+}
+
+test "fromSjon: a place reads :at as a relation, and :idle as a scalar or a vector" {
+    const gpa = testing.allocator;
+    var res = try load(gpa, preamble ++
+        \\(section :name chorus :at 24b :dur 8b)
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b))
+        \\  (lane :name age :kind events (event :at 0b)))
+        \\(place :phrase jump :at (start chorus -1b) :repeat 2
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+        \\  (bind :lane age :target jumpAge :output age :idle -1))
+    , null);
+    defer res.deinit();
+    try expectSilence(&res);
+
+    const p = res.doc.places[0];
+    try testing.expectEqual(try beatTick(23), p.at);
+    try testing.expectEqual(Doc.Edge.start, p.at_rel.?.edge);
+    try testing.expectEqualStrings("chorus", p.at_rel.?.target);
+    try testing.expectEqual(Doc.EventOutput.age, p.binds[1].output.?);
+    try testing.expectEqual(@as(u3, 1), p.binds[1].idle.?.ncomp);
+    try testing.expectEqual(@as(f32, -1), p.binds[1].idle.?.value[0]);
+}
+
+test "fromSjon: a place's lane_offset counts the (lane …) roots before it" {
+    const gpa = testing.allocator;
+    var res = try load(gpa, preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(lane :name first :kind curve (keyframe :at 0b :value 0))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+        \\(lane :name second :kind curve (keyframe :at 0b :value 0))
+        \\(place :phrase jump :at 8b
+        \\  (bind :lane launch :target jumpAge :output age :idle -1))
+    , null);
+    defer res.deinit();
+    try expectSilence(&res);
+
+    try testing.expectEqual(@as(usize, 2), res.doc.places.len);
+    try testing.expectEqual(@as(u32, 1), res.doc.places[0].lane_offset);
+    try testing.expectEqual(@as(u32, 2), res.doc.places[1].lane_offset);
+}
+
+test "fromSjon: an events lane at the timeline's root is events_lane_unplaced" {
+    const gpa = testing.allocator;
+    const source = preamble ++
+        \\(lane :name launch :kind events (event :at 0b))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    try expectDiag(
+        &res,
+        .events_lane_unplaced,
+        0,
+        source,
+        "(lane :name launch :kind events (event :at 0b))",
+        "the events lane 'launch' is at the timeline's root; point events write through the " ++
+            "target a (place …) binds them to, so this lane writes nothing",
+    );
+    // The lane is still read, total walk included.
+    try testing.expectEqual(@as(usize, 1), res.doc.lanes.len);
+    try testing.expectEqual(@as(usize, 1), res.doc.lanes[0].events.len);
+}
+
+test "fromSjon: children that disagree with the lane's kind are lane_children_mixed" {
+    const gpa = testing.allocator;
+    const events_with_note = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events
+        \\    (note :at 0q :dur 1q :key 36)))
+    ;
+    var a = try load(gpa, events_with_note, null);
+    defer a.deinit();
+    try expectDiag(
+        &a,
+        .lane_children_mixed,
+        0,
+        events_with_note,
+        "(note :at 0q :dur 1q :key 36)",
+        "an events lane holds only (event …) children, and this one is a note",
+    );
+
+    const notes_with_event = preamble ++
+        \\(lane :name flash :kind notes
+        \\  (event :at 0b))
+    ;
+    var b = try load(gpa, notes_with_event, null);
+    defer b.deinit();
+    try expectDiag(
+        &b,
+        .lane_children_mixed,
+        0,
+        notes_with_event,
+        "(event :at 0b)",
+        "an event is content only an events lane holds, and this is a notes lane",
+    );
+
+    // The first offending child is the one reported, not every one.
+    const both = preamble ++
+        \\(lane :name flash :kind notes
+        \\  (event :at 0b)
+        \\  (event :at 4b))
+    ;
+    var c = try load(gpa, both, null);
+    defer c.deinit();
+    try testing.expectEqual(@as(usize, 1), c.diags.count(.lane_children_mixed));
+}
+
+test "fromSjon: an event's :at inside a phrase takes no relation" {
+    // The same position reader a note's `:at` uses: inside a phrase a
+    // relation has nothing to land on, phrase positions being local to
+    // phrase zero.
+    try expectCode(preamble ++
+        \\(section :name close :at 16b :dur 1b)
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at (start close))))
+    , .relation_invalid);
+}
+
+test "fromSjon: a placement's whole window counts toward :length" {
+    // `contentEnd` is plan 02's `:length` default: a placement counts as
+    // a clip does — `at + phrase.length × repeat`, whether or not the
+    // phrase's lanes carry anything that sounds.
+    const gpa = testing.allocator;
+    var res = try load(gpa, preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 16b :repeat 3
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    , null);
+    defer res.deinit();
+    try expectSilence(&res);
+
+    try testing.expectEqual(try beatTick(40), contentEnd(&res.doc));
+    // The default length rounds up to a bar; 40b is ten `[4 4]` bars.
+    try testing.expectEqual(try beatTick(40), res.map.length);
+
+    // A `:repeat 0` the manifest refused still floors at one play.
+    const zero = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 17b :repeat 0
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    ;
+    var z = try load(gpa, zero, null);
+    defer z.deinit();
+    try testing.expectEqual(try beatTick(25), contentEnd(&z.doc));
+}
+
+test "fromSjon: a bind naming no lane of the phrase is bind_lane_missing" {
+    const gpa = testing.allocator;
+    const source = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane ghost :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+    try expectDiag(
+        &res,
+        .bind_lane_missing,
+        0,
+        source,
+        "(bind :lane ghost :target jumpPacket :output packet :idle [0 -1 0 -1])",
+        "phrase jump has no lane named ghost, so this bind places nothing",
+    );
+}
+
+test "fromSjon: an unbound phrase lane, and a lane bound twice, are bind_lane_count" {
+    const gpa = testing.allocator;
+    const unbound = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name a :kind curve (keyframe :at 0b :value 0))
+        \\  (lane :name b :kind curve (keyframe :at 0b :value 0)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane a :target zoom))
+    ;
+    var one = try load(gpa, unbound, null);
+    defer one.deinit();
+    try expectDiag(
+        &one,
+        .bind_lane_count,
+        0,
+        unbound,
+        "(place :phrase jump :at 0b\n  (bind :lane a :target zoom))",
+        "phrase jump has a lane b that this placement does not bind; every lane of a placed " ++
+            "phrase is bound",
+    );
+
+    const twice = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name a :kind curve (keyframe :at 0b :value 0)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane a :target zoom)
+        \\  (bind :lane a :target zoom))
+    ;
+    var two = try load(gpa, twice, null);
+    defer two.deinit();
+    try expectDiag(
+        &two,
+        .bind_lane_count,
+        0,
+        twice,
+        "(bind :lane a :target zoom)",
+        "lane a is bound to zoom twice by this placement; one lane writes one target once",
+    );
+}
+
+test "fromSjon: a bind of a computed phrase lane is bind_lane_kind" {
+    const gpa = testing.allocator;
+    const source = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name f :kind formula :expr (sin beat)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane f :target fade))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+    try expectDiag(
+        &res,
+        .bind_lane_kind,
+        0,
+        source,
+        "(bind :lane f :target fade)",
+        "phrase lane f is a computed formula lane, and a placement places lanes with content, " ++
+            "never a computed one",
+    );
+}
+
+test "fromSjon: an events bind owes :output and :idle, and another lane's bind owes neither" {
+    const gpa = testing.allocator;
+    const no_output = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :idle [0 -1 0 -1]))
+    ;
+    var a = try load(gpa, no_output, null);
+    defer a.deinit();
+    try expectDiag(
+        &a,
+        .bind_output_invalid,
+        0,
+        no_output,
+        "(bind :lane launch :target jumpPacket :idle [0 -1 0 -1])",
+        "the bind of lane launch names no :output; an events lane writes a trigger, whose " ++
+            "output is packet or age",
+    );
+
+    const no_idle = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :output packet))
+    ;
+    var b = try load(gpa, no_idle, null);
+    defer b.deinit();
+    try expectDiag(
+        &b,
+        .bind_output_invalid,
+        0,
+        no_idle,
+        "(bind :lane launch :target jumpPacket :output packet)",
+        "the bind of lane launch names no :idle; the target holds this value before the first " ++
+            "event",
+    );
+
+    const curve_output = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name a :kind curve (keyframe :at 0b :value 0)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane a :target zoom :output packet :idle [0 -1 0 -1]))
+    ;
+    var c = try load(gpa, curve_output, null);
+    defer c.deinit();
+    try expectDiag(
+        &c,
+        .bind_output_invalid,
+        0,
+        curve_output,
+        "packet",
+        "the bind of lane a places a curve lane, and only an events lane's bind carries " ++
+            ":output",
+    );
+    try expectDiag(
+        &c,
+        .bind_output_invalid,
+        1,
+        curve_output,
+        "[0 -1 0 -1]",
+        "the bind of lane a places a curve lane, and only an events lane's bind carries " ++
+            ":idle",
+    );
+
+    const age_vector = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpAge :output age :idle [0 -1]))
+    ;
+    var d = try load(gpa, age_vector, null);
+    defer d.deinit();
+    try expectDiag(
+        &d,
+        .bind_output_invalid,
+        0,
+        age_vector,
+        "[0 -1]",
+        "an age output writes one lane, so its :idle is one number; this one has 2 components",
+    );
+}
+
+test "fromSjon: an idle whose width is not the target's arity is bind_arity_mismatch" {
+    const gpa = testing.allocator;
+    const declared = preamble ++
+        \\(target :name jumpPacket :arity 4)
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0]))
+    ;
+    var a = try load(gpa, declared, null);
+    defer a.deinit();
+    try expectDiag(
+        &a,
+        .bind_arity_mismatch,
+        0,
+        declared,
+        "[0 -1 0]",
+        "the target jumpPacket declares arity 4, and this :idle has 3 components",
+    );
+
+    const undeclared = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0]))
+    ;
+    var b = try load(gpa, undeclared, null);
+    defer b.deinit();
+    try expectDiag(
+        &b,
+        .bind_arity_mismatch,
+        0,
+        undeclared,
+        "[0 -1 0]",
+        "the document does not declare the target jumpPacket, so its :idle must have four " ++
+            "components; this one has 3",
+    );
+
+    const age_wide = preamble ++
+        \\(target :name jumpAge :arity 4)
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpAge :output age :idle -1))
+    ;
+    var c = try load(gpa, age_wide, null);
+    defer c.deinit();
+    try expectDiag(
+        &c,
+        .bind_arity_mismatch,
+        0,
+        age_wide,
+        "-1",
+        "the target jumpAge declares arity 4, and an age output needs a scalar target",
+    );
+}
+
+test "fromSjon: two curve writers on one target, and two event triggers, are place_writer_conflict" {
+    const gpa = testing.allocator;
+    const curves = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name a :kind curve (keyframe :at 0b :value 0)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane a :target zoom))
+        \\(place :phrase jump :at 8b
+        \\  (bind :lane a :target zoom))
+    ;
+    var a = try load(gpa, curves, null);
+    defer a.deinit();
+    try expectDiag(
+        &a,
+        .place_writer_conflict,
+        0,
+        curves,
+        "(bind :lane a :target zoom)", // the SECOND one
+        "target zoom already has a curve writer from the bind of lane a; two curve writers on " ++
+            "one target fight, and the later write wins",
+    );
+
+    const events = preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+        \\(place :phrase jump :at 8b
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    ;
+    var b = try load(gpa, events, null);
+    defer b.deinit();
+    try expectDiag(
+        &b,
+        .place_writer_conflict,
+        0,
+        events,
+        "(bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])", // second
+        "target jumpPacket already has a trigger from the bind of lane launch; a second event " ++
+            "bind would fight it, and the later write wins",
+    );
+
+    const native = preamble ++
+        \\(lane :name launch :kind notes :target jumpPacket
+        \\  (note :at 0q :dur 1q :key 36))
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    ;
+    var c = try load(gpa, native, null);
+    defer c.deinit();
+    try expectDiag(
+        &c,
+        .place_writer_conflict,
+        0,
+        native,
+        "(bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])",
+        "target jumpPacket already has a trigger from the native notes lane launch; a second " ++
+            "event bind would fight it, and the later write wins",
+    );
+}
+
+test "fromSjon: one lane bound to two different targets is legal" {
+    // The packet and the age of one schedule: a lane may drive several
+    // targets, and only a repeated (lane, target) pair is a duplicate.
+    try expectClean(preamble ++
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+        \\  (bind :lane launch :target jumpAge :output age :idle -1))
+    );
+}
+
 test "fromSjon: a pass-through (transport …) or (tempo …) is passthrough_conducts" {
     try expectCode(
         preamble ++ "(transport :bpm 120 :meter [4 4] :dur 16bar)",
@@ -2980,13 +4299,6 @@ test "fromSjon: a (scene …) under a section's name is scene_duplicate" {
     try expectCode(preamble ++
         \\(section :name intro :at 0bar :dur 16bar)
         \\(scene :name intro :at 0b :dur 4b)
-    , .scene_duplicate);
-}
-
-test "fromSjon: two sections of one name are scene_duplicate too" {
-    try expectCode(preamble ++
-        \\(section :name intro :at 0bar :dur 16bar)
-        \\(section :name intro :at 16bar :dur 16bar)
     , .scene_duplicate);
 }
 
@@ -3541,6 +4853,96 @@ test "fromSjon: :ease, :query and :expr keep their source text whole" {
     try testing.expectEqual(@as(u3, 3), res.doc.lanes[0].keyframes[0].ncomp);
     try testing.expectEqualStrings("(euclid 3 8 1)", res.doc.lanes[1].query_src.?);
     try testing.expectEqualStrings("(sin (* beat 6.2832))", res.doc.lanes[2].expr_src.?);
+}
+
+test "fromSjon: what the tree reports for heads inside a walk-opaque :expr" {
+    // The origin reader walks the `:expr` value's TREE, and the slot is
+    // `:walk-opaque`: the validator and the lowering pass never descend
+    // into it. This pins what a nested form looks like after that — its
+    // head exactly as written, no namespace, children in source order —
+    // before `readExpr` depends on it.
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+
+    const source = preamble ++
+        \\(lane :name pulse :kind formula :expr (+ 17 (since (start close))))
+    ;
+    var validated = try Schema.validate(gpa, &schema, source);
+    defer validated.deinit();
+    const tree = &validated.tree;
+
+    var found = false;
+    for (validated.data_forest) |root| {
+        if (tree.tagOf(root) != .form) continue;
+        const lane = tree.formHeader(root);
+        if (!std.mem.eql(u8, lane.head, "lane")) continue;
+        for (lane.children) |child| {
+            if (tree.tagOf(child) != .kvpair) continue;
+            const kv = tree.kvpairHeader(child);
+            if (!std.mem.eql(u8, kv.key, "expr")) continue;
+            const plus = tree.formHeader(kv.value);
+            try testing.expectEqualStrings("+", plus.head);
+            try testing.expect(plus.namespace == null);
+            try testing.expectEqual(@as(usize, 2), plus.children.len);
+            try testing.expectEqual(Ast.Tag.number_i64, tree.tagOf(plus.children[0]));
+
+            const since = tree.formHeader(plus.children[1]);
+            try testing.expectEqualStrings("since", since.head);
+            try testing.expect(since.namespace == null);
+            try testing.expectEqual(@as(usize, 1), since.children.len);
+
+            const rel = tree.formHeader(since.children[0]);
+            try testing.expectEqualStrings("start", rel.head);
+            try testing.expect(rel.namespace == null);
+            try testing.expectEqualStrings("close", tree.symbolText(rel.children[0]));
+            try testing.expectEqualStrings(
+                "(start close)",
+                source[tree.spanOf(since.children[0]).start..tree.spanOf(since.children[0]).end],
+            );
+            found = true;
+        }
+    }
+    try testing.expect(found);
+}
+
+test "fromSjon: a namespace-qualified origin reads like a bare one" {
+    // The lowering scans the expression's text, so the loader and the
+    // scanner must agree on what a qualified head is. SJON's tree splits
+    // `tempura/since` into namespace `tempura` and head `since`; this
+    // pins that both forms name the same origin and land the same.
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name close :at 16b :dur 8b)
+        \\(lane :name a :kind formula :target a :expr (tempura/since (tempura/start close)))
+        \\(lane :name b :kind formula :target b :expr (since (start close)))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+    try expectSilence(&res);
+    try testing.expectEqual(@as(usize, 1), res.doc.lanes[0].origins.len);
+    try testing.expectEqual(@as(usize, 1), res.doc.lanes[1].origins.len);
+    try testing.expectEqual(try beatTick(16), res.doc.lanes[0].origins[0].from_tick);
+    try testing.expectEqualStrings(
+        "(tempura/since (tempura/start close))",
+        source[res.doc.lanes[0].origins[0].span.start..res.doc.lanes[0].origins[0].span.end],
+    );
+    // The exporter has only the expression, so each origin's span less the
+    // expression's start is where its form sits inside that text — pinned
+    // here, at the two numbers' source. The qualified lane's form is its
+    // own text, as written.
+    const forms = [_][]const u8{
+        "(tempura/since (tempura/start close))",
+        "(since (start close))",
+    };
+    for (res.doc.lanes, forms) |lane, form| {
+        try testing.expect(!lane.origins_dropped);
+        const expr = lane.expr_src.?;
+        const origin = lane.origins[0];
+        const from = origin.span.start - lane.expr_span.start;
+        const to = origin.span.end - lane.expr_span.start;
+        try testing.expectEqualStrings(form, expr[from..to]);
+    }
 }
 
 test "fromSjon: a keyframe value or a :range f32 cannot hold is the manifest's refusal and a 0" {
@@ -4554,12 +5956,767 @@ test "fromSjon: a bound IT curve lane names one :column" {
     );
 }
 
+// ---------------------------------------------------------------------
+// Relations — a position written against a landmark
+// ---------------------------------------------------------------------
+
+/// The Tide conductor: 120 quarter notes a minute to `16b`, then 166, in
+/// `[4 4]` — the tempo break every relation below is asked at. A beat is
+/// a quarter here, so `Nb` is `Nq`.
+const tide =
+    \\(timeline)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(tempo-point :at 16q :qpm 166)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\
+;
+
+/// `n` beats as ticks on the fixture's `[4 4]`.
+fn beatTick(n: f64) !i64 {
+    return Pos.tickFromQuarters(n);
+}
+
+/// The section named `name`, failing the test when there is none.
+fn sectionNamed(d: *const Doc.Doc, name: []const u8) !Doc.Section {
+    for (d.sections) |s| {
+        if (std.mem.eql(u8, s.name, name)) return s;
+    }
+    std.debug.print("\nno section named {s} among {d}\n", .{ name, d.sections.len });
+    return error.TestUnexpectedResult;
+}
+
+/// A section opens `at` beats in and lasts `dur` beats.
+fn expectWindow(d: *const Doc.Doc, name: []const u8, at: f64, dur: f64) !void {
+    const s = try sectionNamed(d, name);
+    errdefer std.debug.print("{s}: at {d}, dur {d}\n", .{ name, s.at, s.dur });
+    try testing.expectEqual(try beatTick(at), s.at);
+    try testing.expectEqual(try beatTick(dur), s.dur);
+}
+
+/// No diagnostic at all — an SJON one no more than a tempura one.
+fn expectSilence(res: *const Result) !void {
+    if (res.diags.items().len == 0) return;
+    for (res.diags.items()) |d| std.debug.print("  {t}: {s}\n", .{ d.code, d.message });
+    return error.UnexpectedDiagnostics;
+}
+
+/// The `n`th diagnostic of `code` says `message`, at a span whose text is
+/// `token`.
+fn expectDiag(
+    res: *const Result,
+    code: Diag.Code,
+    n: usize,
+    source: []const u8,
+    token: []const u8,
+    message: []const u8,
+) !void {
+    var seen: usize = 0;
+    for (res.diags.items()) |d| {
+        if (d.code != code) continue;
+        if (seen == n) {
+            errdefer std.debug.print("{t} #{d}: {s}\n", .{ code, n, d.message });
+            try testing.expectEqualStrings(message, d.message);
+            try testing.expectEqualStrings(token, source[d.span.start..d.span.end]);
+            return;
+        }
+        seen += 1;
+    }
+    std.debug.print(
+        "\nno {t} #{d} among {d} diagnostic(s):\n",
+        .{ code, n, res.diags.items().len },
+    );
+    for (res.diags.items()) |d| std.debug.print("  {t}: {s}\n", .{ d.code, d.message });
+    return error.TestUnexpectedResult;
+}
+
+test "fromSjon: a relation lands on its landmark, in dependency order, forward references included" {
+    const gpa = testing.allocator;
+    var res = try load(gpa, tide ++
+        \\(section :name verse :at 0bar :dur 24b)
+        \\(section :name close :at 16b :dur 8b)
+        \\(section :name chorus :at 24b :until 52b)
+        \\(cue :name "Drum accent" :id accent :at 24b)
+        \\(section :name hit :at (at-cue accent 0.25b) :dur 1b)
+        \\(section :name before :at (end close -1b) :dur 1b)
+        \\(section :name late :at (end chorus -4b) :dur 1b)
+        \\(section :name top :at (start chorus) :dur 1b)
+        \\(section :name tail :at 40b :until (end chorus))
+        \\(section :name c :at (start b) :dur 1b)
+        \\(section :name b :at (end a) :dur 1b)
+        \\(section :name a :at 60b :dur 2b)
+    , null);
+    defer res.deinit();
+    try expectSilence(&res);
+    const d = &res.doc;
+
+    // Literals, a literal `:until`, and a `:until` that is a relation.
+    try expectWindow(d, "verse", 0, 24);
+    try expectWindow(d, "close", 16, 8);
+    try expectWindow(d, "chorus", 24, 28);
+    try expectWindow(d, "tail", 40, 12);
+
+    // The brief's table: `(start chorus)` with chorus at 24b; `(end close
+    // -1b)` with close 16b..24b; `(at-cue accent 0.25b)` with the cue at
+    // 24b; `(end chorus -4b)` with chorus `:until 52b`. A `:dur` is
+    // measured from the start it finds: `1b` from a quarter of the way
+    // into a beat runs to the next beat line, as it always has.
+    try expectWindow(d, "top", 24, 1);
+    try expectWindow(d, "before", 23, 1);
+    try expectWindow(d, "hit", 24.25, 0.75);
+    try expectWindow(d, "late", 48, 1);
+
+    // A forward chain: `c` opens where `b` closes and `b` where `a` does,
+    // each naming a section declared AFTER it.
+    try expectWindow(d, "a", 60, 2);
+    try expectWindow(d, "b", 62, 1);
+    try expectWindow(d, "c", 62, 1);
+
+    // What was written is kept beside the ticks: the cue's `:id`, the
+    // relation of each relation-written edge, the `:until` in either
+    // spelling, and nothing on a literal.
+    try testing.expectEqual(@as(usize, 11), d.sections.len);
+    try testing.expectEqual(@as(usize, 1), d.cues.len);
+    try testing.expectEqualStrings("accent", d.cues[0].id.?);
+    try testing.expectEqual(try beatTick(24), d.cues[0].at);
+    try testing.expect(d.cues[0].at_rel == null);
+
+    const hit = try sectionNamed(d, "hit");
+    try testing.expectEqual(Doc.Edge.at_cue, hit.at_rel.?.edge);
+    try testing.expectEqualStrings("accent", hit.at_rel.?.target);
+    try testing.expectEqual(@as(f64, 0.25), hit.at_rel.?.offset.?.value);
+    try testing.expectEqual(Pos.Unit.b, hit.at_rel.?.offset.?.unit);
+
+    const before = try sectionNamed(d, "before");
+    try testing.expectEqual(Doc.Edge.end, before.at_rel.?.edge);
+    try testing.expectEqual(@as(f64, -1), before.at_rel.?.offset.?.value);
+    const top = try sectionNamed(d, "top");
+    try testing.expect(top.at_rel.?.offset == null);
+    const verse = try sectionNamed(d, "verse");
+    try testing.expect(verse.at_rel == null and verse.until == null);
+
+    const chorus = try sectionNamed(d, "chorus");
+    try testing.expectEqual(@as(f64, 52), chorus.until.?.literal.value);
+    try testing.expectEqual(Pos.Unit.b, chorus.until.?.literal.unit);
+    const tail = try sectionNamed(d, "tail");
+    try testing.expectEqual(Doc.Edge.end, tail.until.?.relation.edge);
+    try testing.expectEqualStrings("chorus", tail.until.?.relation.target);
+}
+
+test "fromSjon: a beat is a beat on either side of a tempo break, and only its seconds show it" {
+    const gpa = testing.allocator;
+    var res = try load(gpa, tide ++
+        \\(section :name edge :at 16b :dur 8b)
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (start edge -1b) :value 0.0)
+        \\  (keyframe :at (start edge 1b) :value 0.1)
+        \\  (keyframe :at (start edge 1.5q) :value 0.2)
+        \\  (keyframe :at (start edge 7t) :value 0.3)
+        \\  (keyframe :at (start edge 0.3b) :value 0.4))
+    , null);
+    defer res.deinit();
+    try expectSilence(&res);
+    const keys = res.doc.lanes[0].keyframes;
+    try testing.expectEqual(@as(usize, 5), keys.len);
+
+    // `edge` opens ON the break, at 16b: a beat back and a beat forward.
+    const back = try beatTick(15);
+    const fwd = try beatTick(17);
+    try testing.expectEqual(back, keys[0].at);
+    try testing.expectEqual(fwd, keys[1].at);
+    try testing.expectApproxEqAbs(
+        @as(f64, 0.5),
+        res.map.secondsFromTick(try beatTick(16)) - res.map.secondsFromTick(back),
+        1e-9,
+    );
+    try testing.expectApproxEqAbs(
+        30.0 / 83.0,
+        res.map.secondsFromTick(fwd) - res.map.secondsFromTick(try beatTick(16)),
+        1e-9,
+    );
+
+    // `q` and `t` are the grid's own, and three tenths of a beat is exact:
+    // one rounding, through `Pos.tickFromQuarters`.
+    try testing.expectEqual(try beatTick(17.5), keys[2].at);
+    try testing.expectEqual(try beatTick(16) + 7, keys[3].at);
+    try testing.expectEqual(try beatTick(16) + 13_837_824, keys[4].at);
+
+    // Every one of them keeps the relation that placed it, in its unit.
+    try testing.expectEqual(Pos.Unit.b, keys[0].at_rel.?.offset.?.unit);
+    try testing.expectEqual(Pos.Unit.q, keys[2].at_rel.?.offset.?.unit);
+    try testing.expectEqual(Pos.Unit.t, keys[3].at_rel.?.offset.?.unit);
+}
+
+test "fromSjon: bar, s and f offsets, and a beat offset across a meter change, are offset_unsupported" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 =
+        \\(timeline)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [3 4])
+        \\(meter-point :at 2bar :sig [4 4])
+        \\(section :name edge :at 2bar :dur 8b)
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (start edge 1bar) :value 0.0)
+        \\  (keyframe :at (start edge 1s) :value 0.1)
+        \\  (keyframe :at (start edge 1f) :value 0.2)
+        \\  (keyframe :at (start edge -1b) :value 0.3)
+        \\  (keyframe :at (start edge -1q) :value 0.4))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    // Each at its own offset token, and nothing said twice.
+    try testing.expectEqual(@as(usize, 4), res.diags.count(.offset_unsupported));
+    try testing.expectEqual(@as(usize, 4), res.diags.items().len);
+    try expectDiag(&res, .offset_unsupported, 0, source, "1bar",
+        "an offset in this unit is not supported yet; write it in q, t or b: (start edge 1bar)");
+    try expectDiag(&res, .offset_unsupported, 1, source, "1s",
+        "an offset in this unit is not supported yet; write it in q, t or b: (start edge 1s)");
+    try expectDiag(&res, .offset_unsupported, 2, source, "1f",
+        "an offset in this unit is not supported yet; write it in q, t or b: (start edge 1f)");
+    // A beat OFFSET starts in the `[4 4]` the landmark sits in and may
+    // not leave it; a quarter may.
+    try expectDiag(&res, .offset_unsupported, 3, source, "-1b",
+        "a beat offset may not cross a meter change: (start edge -1b)");
+
+    // The refused keyframes are dropped like bad literals; the quarter
+    // stays, one beat back from bar 2.
+    try testing.expectEqual(@as(usize, 1), res.doc.lanes[0].keyframes.len);
+    try testing.expectEqual(try beatTick(5), res.doc.lanes[0].keyframes[0].at);
+}
+
+test "fromSjon: a relation that lands off the grid is position_negative or tick_overflow, and drops its slot" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name wide :at 0b :dur 64b)
+        \\(section :name x :at (start wide -1b) :dur 1b)
+        \\(section :name y :at (start wide 1e15q) :dur 1b)
+        \\(cue :name "n" :at (start wide -1b))
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (start wide -1b) :value 1.0))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    try testing.expectEqual(@as(usize, 3), res.diags.count(.position_negative));
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.tick_overflow));
+    try testing.expectEqual(@as(usize, 4), res.diags.items().len);
+    try expectDiag(&res, .position_negative, 0, source, "(start wide -1b)",
+        "(start wide -1b) lands before the start of the timeline");
+    // The offset is spelled by the printer's number rule, as every
+    // number in a message is.
+    try expectDiag(&res, .tick_overflow, 0, source, "(start wide 1e15q)",
+        "(start wide 1000000000000000q) lands past the grid ceiling 9007199254740992");
+
+    // Like a bad literal: the section, the cue and the keyframe are gone,
+    // and the landmark they named is untouched.
+    try testing.expectEqual(@as(usize, 1), res.doc.sections.len);
+    try testing.expectEqualStrings("wide", res.doc.sections[0].name);
+    try testing.expectEqual(@as(usize, 0), res.doc.cues.len);
+    try testing.expectEqual(@as(usize, 0), res.doc.lanes[0].keyframes.len);
+}
+
+test "fromSjon: a section that closes before it opens is bounds_reversed, and stays empty" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name zero :at 0b :dur 0b)
+        \\(section :name lit :at 4b :until 1b)
+        \\(section :name rel :at 4b :until (start zero))
+        \\(section :name dep :at (end lit) :dur 1b)
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    try testing.expectEqual(@as(usize, 2), res.diags.count(.bounds_reversed));
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.reference_unresolved));
+    try testing.expectEqual(@as(usize, 3), res.diags.items().len);
+    // Said at the END's token: the `:until` literal, then the relation.
+    const opens = try beatTick(4);
+    var text: [160]u8 = undefined;
+    try expectDiag(&res, .bounds_reversed, 0, source, "1b", try std.fmt.bufPrint(
+        &text,
+        "section lit closes at tick {d}, before it opens at tick {d}",
+        .{ try beatTick(1), opens },
+    ));
+    try expectDiag(&res, .bounds_reversed, 1, source, "(start zero)", try std.fmt.bufPrint(
+        &text,
+        "section rel closes at tick {d}, before it opens at tick {d}",
+        .{ 0, opens },
+    ));
+
+    // Kept, empty — the name stays what its author wrote — and refused as
+    // a landmark: the section that opened on `lit`'s end is dropped.
+    const lit = try sectionNamed(&res.doc, "lit");
+    try testing.expectEqual(opens, lit.at);
+    try testing.expectEqual(@as(i64, 0), lit.dur);
+    try testing.expectEqual(@as(f64, 1), lit.until.?.literal.value);
+    const rel = try sectionNamed(&res.doc, "rel");
+    try testing.expectEqual(opens, rel.at);
+    try testing.expectEqual(@as(i64, 0), rel.dur);
+    try testing.expectEqualStrings("zero", rel.until.?.relation.target);
+    try testing.expectEqual(@as(usize, 3), res.doc.sections.len);
+    try expectDiag(&res, .reference_unresolved, 0, source, "(end lit)",
+        "this relation names lit.end, which does not resolve");
+}
+
+test "fromSjon: two cues that wait on each other are reference_cycle, once each, naming the whole path" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(cue :name "a" :id a :at (at-cue b))
+        \\(cue :name "b" :id b :at (at-cue a))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    try testing.expectEqual(@as(usize, 2), res.diags.count(.reference_cycle));
+    try testing.expectEqual(@as(usize, 2), res.diags.items().len);
+    try expectDiag(&res, .reference_cycle, 0, source, "(at-cue b)",
+        "relations wait on each other in a circle: cue a → cue b → cue a");
+    try expectDiag(&res, .reference_cycle, 1, source, "(at-cue a)",
+        "relations wait on each other in a circle: cue b → cue a → cue b");
+    try testing.expectEqual(@as(usize, 0), res.doc.cues.len);
+}
+
+test "fromSjon: x :until (start y) with y :at (end x) is a cycle, and a keyframe on it is reference_unresolved" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name x :at 0b :until (start y))
+        \\(section :name y :at (end x) :dur 1b)
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (end x) :value 1.0))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    try testing.expectEqual(@as(usize, 2), res.diags.count(.reference_cycle));
+    try expectDiag(&res, .reference_cycle, 0, source, "(start y)",
+        "relations wait on each other in a circle: x.end → y.start → x.end");
+    try expectDiag(&res, .reference_cycle, 1, source, "(end x)",
+        "relations wait on each other in a circle: y.start → x.end → y.start");
+
+    // What merely HANGS OFF the cycle is not on it: one
+    // `reference_unresolved`, naming the landmark it waited on.
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.reference_unresolved));
+    try testing.expectEqual(@as(usize, 3), res.diags.items().len);
+    try expectDiag(&res, .reference_unresolved, 0, source, "(end x)",
+        "this relation names x.end, which does not resolve");
+    try testing.expectEqual(@as(usize, 0), res.doc.sections.len);
+    try testing.expectEqual(@as(usize, 0), res.doc.lanes[0].keyframes.len);
+}
+
+test "fromSjon: a relation's arity is relation_invalid, and so is a relation at the root or in a phrase's lane" {
+    const gpa = testing.allocator;
+    const wide = tide ++ "(section :name wide :at 0b :dur 64b)";
+    const bad = [_][]const u8{
+        "(section :name s :at (start) :dur 1b)",
+        "(section :name s :at (start wide 1b 2b) :dur 1b)",
+        "(section :name s :at (start wide wide) :dur 1b)",
+        "(section :name s :at (start 1b wide) :dur 1b)",
+        "(section :name s :at (start wide :offset 1b) :dur 1b)",
+        "(section :name s :at 1b :until (end))",
+        "(section :name s :at (since wide) :dur 1b)",
+        "(cue :name \"c\" :at (at-cue wide 1b 2b))",
+        "(lane :name glow :kind curve (keyframe :at (end) :value 1.0))",
+        "(lane :name glow :kind curve (note :at (start) :dur 1q :key 60))",
+        "(lane :name glow :kind notes (clip :at (at-cue wide 1b 2b) :phrase fill))",
+    };
+    // One landmark, then at most one offset; a relation's head is one of
+    // the three. Each malformed relation is said once and drops its slot.
+    for (bad) |form| {
+        const source = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ wide, form }, 0);
+        defer gpa.free(source);
+        var res = try load(gpa, source, null);
+        defer res.deinit();
+        errdefer std.debug.print("{s}\n", .{form});
+        try testing.expectEqual(@as(usize, 1), res.diags.count(.relation_invalid));
+        try testing.expectEqual(@as(usize, 1), res.doc.sections.len);
+    }
+
+    // A relation is a VALUE: as a document root it is refused, and is not
+    // passed through as a pacer root would be.
+    for ([_][]const u8{ "(start wide)", "(end wide -1b)", "(at-cue wide)" }) |root| {
+        const source = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ wide, root }, 0);
+        defer gpa.free(source);
+        var res = try load(gpa, source, null);
+        defer res.deinit();
+        try testing.expectEqual(@as(usize, 1), res.diags.count(.relation_invalid));
+        try testing.expectEqual(@as(usize, 0), res.doc.passthrough.len);
+    }
+
+    // A phrase starts at its own tick 0 and is placed by a clip: a
+    // relation inside one of its lanes has nothing to land on.
+    var res = try load(gpa, wide ++
+        \\(phrase :name fill :length 4b
+        \\  (lane :name inner :kind curve
+        \\    (keyframe :at (start wide) :value 1.0)))
+    , null);
+    defer res.deinit();
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.relation_invalid));
+    try testing.expectEqual(@as(usize, 1), res.diags.items().len);
+    try testing.expectEqual(@as(usize, 0), res.doc.phrases[0].lanes[0].keyframes.len);
+}
+
+test "fromSjon: a section whose :name is no symbol is the manifest's complaint, and no landmark" {
+    // The walk is total on a document the manifest has already refused: a
+    // name that does not read is no crash and no landmark, the section is
+    // what it always was, and a relation that cannot name it is SJON's.
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = preamble ++
+        \\(section :name "intro" :at 0bar :dur 16bar)
+        \\(section :name next :at (start intro) :dur 1bar)
+        \\(cue :name "a" :id a :at 1bar)
+        \\(cue :name "b" :id a :at 2bar)
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+    // The manifest's `wrong_underlying` for the name, SJON's own
+    // `not_cross_ref` for the relation that cannot name it, and its
+    // `duplicate_cross_ref_target` for the second `:id`: three of SJON's
+    // and not a word from tempura.
+    try testing.expectEqual(@as(usize, 3), res.diags.items().len);
+    try testing.expectEqual(@as(usize, 3), res.diags.count(.sjon_diagnostic));
+    try testing.expectEqual(@as(usize, 0), res.diags.count(.reference_unresolved));
+    try testing.expectEqual(@as(usize, 0), res.diags.count(.relation_invalid));
+    // The nameless section is kept as it always was, and the one that
+    // named it is dropped like a bad literal; of two cues under one `:id`
+    // both are kept, the first being the landmark.
+    try testing.expectEqual(@as(usize, 1), res.doc.sections.len);
+    try testing.expectEqualStrings("", res.doc.sections[0].name);
+    try testing.expectEqual(@as(usize, 2), res.doc.cues.len);
+    try testing.expectEqualStrings("a", res.doc.cues[0].id.?);
+}
+
+test "fromSjon: zero-length, overlapping and gapped sections are legal, and landmarks all the same" {
+    const gpa = testing.allocator;
+    var res = try load(gpa, tide ++
+        \\(section :name one :at 0b :until 0b)
+        \\(section :name zero :at 8b :dur 0b)
+        \\(section :name two :at 2b :dur 8b)
+        \\(section :name three :at 4b :dur 2b)
+        \\(section :name far :at 40b :dur 1b)
+        \\(section :name on-zero :at (start zero) :dur 1b)
+        \\(section :name inside :at (end two) :dur 0b)
+    , null);
+    defer res.deinit();
+    try expectSilence(&res);
+    try expectWindow(&res.doc, "one", 0, 0);
+    try expectWindow(&res.doc, "zero", 8, 0);
+    try expectWindow(&res.doc, "two", 2, 8);
+    try expectWindow(&res.doc, "three", 4, 2);
+    try expectWindow(&res.doc, "far", 40, 1);
+    try expectWindow(&res.doc, "on-zero", 8, 1);
+    try expectWindow(&res.doc, "inside", 10, 0);
+}
+
+test "fromSjon: origins land on their landmarks, in expression order, forms kept" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name verse :at 0b :dur 16b)
+        \\(section :name close :at 16b :dur 8b)
+        \\(section :name chorus :at 24b :until 52b)
+        \\(cue :name "First call" :id call :at 8b)
+        \\(cue :name "Drum accent" :id accent :at 24b)
+        \\(lane :name call-time :kind formula :target callAge :expr (since (at-cue call)))
+        \\(lane :name hit-time :kind formula :target hitAge
+        \\  :expr (since (at-cue accent 0.25b)))
+        \\(lane :name before :kind formula :target before :expr (since (end close -1b)))
+        \\(lane :name push :kind formula :target push
+        \\  :expr (progress (start close) (end close) :outside clamp))
+        \\(lane :name water :kind formula :target water
+        \\  :expr (progress (start chorus) (end chorus -4b) :outside extend))
+        \\(lane :name sea-time :kind formula :target seaBeat
+        \\  :expr (+ 17 (since (start chorus))))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+    try expectSilence(&res);
+    const d = &res.doc;
+
+    try testing.expectEqual(@as(usize, 6), d.lanes.len);
+    const want = [_]struct { at: f64, form: []const u8 }{
+        .{ .at = 8, .form = "(since (at-cue call))" },
+        .{ .at = 24.25, .form = "(since (at-cue accent 0.25b))" },
+        .{ .at = 23, .form = "(since (end close -1b))" },
+        .{ .at = 16, .form = "(progress (start close) (end close) :outside clamp)" },
+        .{ .at = 24, .form = "(progress (start chorus) (end chorus -4b) :outside extend)" },
+        .{ .at = 24, .form = "(since (start chorus))" },
+    };
+    for (want, 0..) |row, i| {
+        const origins = d.lanes[i].origins;
+        try testing.expectEqual(@as(usize, 1), origins.len);
+        const o = origins[0];
+        try testing.expectEqual(try beatTick(row.at), o.from_tick);
+        // The span is the DOCUMENT's, not the expression's: the slice is
+        // the form exactly as the author wrote it.
+        try testing.expectEqualStrings(row.form, source[o.span.start..o.span.end]);
+        // The expression keeps its own bytes whole, origins included.
+        try testing.expect(std.mem.indexOf(u8, d.lanes[i].expr_src.?, row.form) != null);
+        // The landmark and its offset survive as written.
+        switch (o.from.edge) {
+            .at_cue => try testing.expectEqualStrings(
+                if (i == 0) "call" else "accent",
+                o.from.target,
+            ),
+            .end => try testing.expectEqualStrings("close", o.from.target),
+            .start => try testing.expectEqualStrings(
+                if (i >= 4) "chorus" else "close",
+                o.from.target,
+            ),
+        }
+    }
+
+    // `progress` keeps its two ends and the outside rule it named; the
+    // first is 0 at `close`'s start and the second is 1 when `chorus`'s
+    // end is four beats away.
+    const push = d.lanes[3].origins[0];
+    try testing.expectEqual(Doc.Origin.Kind.progress, push.kind);
+    try testing.expectEqual(Doc.Origin.Outside.clamp, push.outside);
+    try testing.expectEqual(try beatTick(24), push.until_tick);
+    try testing.expectEqualStrings("close", push.until.?.target);
+    const water = d.lanes[4].origins[0];
+    try testing.expectEqual(Doc.Origin.Outside.extend, water.outside);
+    try testing.expectEqual(try beatTick(48), water.until_tick);
+    // A `since` carries no window.
+    try testing.expect(push.from.offset == null);
+    try testing.expect(d.lanes[0].origins[0].until == null);
+    try testing.expectEqual(@as(i64, 0), d.lanes[0].origins[0].until_tick);
+
+    // A compound expression keeps its structure and its one origin.
+    try testing.expectEqualStrings("(+ 17 (since (start chorus)))", d.lanes[5].expr_src.?);
+    try testing.expectEqualStrings(
+        "(since (start chorus))",
+        source[d.lanes[5].origins[0].span.start..d.lanes[5].origins[0].span.end],
+    );
+}
+
+test "fromSjon: origin_invalid — the shapes since and progress do not take" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name close :at 16b :dur 8b)
+        \\(lane :name a :kind formula :expr (since))
+        \\(lane :name b :kind formula :expr (since (start close) 1b))
+        \\(lane :name c :kind formula :expr (progress (start close) (end close)))
+        \\(lane :name d :kind formula
+        \\  :expr (progress (start close) (end close) :outside sometimes))
+        \\(lane :name e :kind formula
+        \\  :expr (progress (start close) :outside clamp (end close)))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    try testing.expectEqual(@as(usize, 5), res.diags.count(.origin_invalid));
+    try testing.expectEqual(@as(usize, 5), res.diags.items().len);
+    try expectDiag(&res, .origin_invalid, 0, source, "(since)",
+        "a since origin is exactly one relation, as in (since (start chorus))");
+    try expectDiag(&res, .origin_invalid, 1, source, "(since (start close) 1b)",
+        "a since origin is exactly one relation, as in (since (start chorus))");
+    try expectDiag(&res, .origin_invalid, 2, source, "(progress (start close) (end close))",
+        "a progress origin is two relations and one :outside of clamp or extend, " ++
+            "as in (progress (start close) (end close) :outside clamp)");
+    try expectDiag(&res, .origin_invalid, 3, source,
+        "(progress (start close) (end close) :outside sometimes)",
+        "a progress origin is two relations and one :outside of clamp or extend, " ++
+            "as in (progress (start close) (end close) :outside clamp)");
+    try expectDiag(&res, .origin_invalid, 4, source,
+        "(progress (start close) :outside clamp (end close))",
+        "a progress origin is two relations and one :outside of clamp or extend, " ++
+            "as in (progress (start close) (end close) :outside clamp)");
+
+    // The expression keeps its text; no origin was kept, and the lane says
+    // a form was dropped — how the exporter knows it must not be emitted.
+    for (res.doc.lanes) |lane| {
+        try testing.expect(lane.origins.len == 0);
+        try testing.expect(lane.origins_dropped);
+        try testing.expect(lane.expr_src != null);
+    }
+}
+
+test "fromSjon: reference_dangling — a name no form declares inside an :expr" {
+    // SJON resolves cross-references in a position slot and says
+    // `not_cross_ref`; it never looks inside a walk-opaque expression, so
+    // this is the loader's to say — at the target token, and once.
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name close :at 16b :dur 8b)
+        \\(cue :name "Drum accent" :id accent :at 24b)
+        \\(lane :name a :kind formula :expr (since (start nowhere)))
+        \\(lane :name b :kind formula
+        \\  :expr (progress (start close) (start nope) :outside clamp))
+        \\(lane :name c :kind formula :expr (since (at-cue missing)))
+        \\(lane :name d :kind formula :expr (+ 1 (since (end absent))))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    try testing.expectEqual(@as(usize, 4), res.diags.count(.reference_dangling));
+    try testing.expectEqual(@as(usize, 4), res.diags.items().len);
+    try expectDiag(&res, .reference_dangling, 0, source, "nowhere",
+        "names nowhere, which no section declares");
+    try expectDiag(&res, .reference_dangling, 1, source, "nope",
+        "names nope, which no section declares");
+    try expectDiag(&res, .reference_dangling, 2, source, "missing",
+        "names missing, which no cue declares");
+    try expectDiag(&res, .reference_dangling, 3, source, "absent",
+        "names absent, which no section declares");
+    for (res.doc.lanes) |lane| {
+        try testing.expect(lane.origins.len == 0);
+        try testing.expect(lane.origins_dropped);
+    }
+}
+
+test "fromSjon: origin_span — a progress window that does not open before it closes" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name verse :at 0b :dur 16b)
+        \\(section :name close :at 16b :dur 8b)
+        \\(lane :name a :kind formula
+        \\  :expr (progress (start close) (start close) :outside clamp))
+        \\(lane :name b :kind formula
+        \\  :expr (progress (start close) (start verse) :outside extend))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    try testing.expectEqual(@as(usize, 2), res.diags.count(.origin_span));
+    try testing.expectEqual(@as(usize, 0), res.diags.count(.position_negative));
+    try expectDiag(&res, .origin_span, 0, source,
+        "(progress (start close) (start close) :outside clamp)",
+        "progress needs a window that opens before it closes");
+    try expectDiag(&res, .origin_span, 1, source,
+        "(progress (start close) (start verse) :outside extend)",
+        "progress needs a window that opens before it closes");
+    for (res.doc.lanes) |lane| {
+        try testing.expect(lane.origins.len == 0);
+        try testing.expect(lane.origins_dropped);
+    }
+}
+
+test "fromSjon: an origin in a phrase's formula is refused, and an offset rides as it does" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name close :at 16b :dur 8b)
+        \\(phrase :name fill :length 4b
+        \\  (lane :name inner :kind formula :expr (since (start close))))
+        \\(lane :name offset :kind formula :expr (since (start close 1bar)))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    // A phrase starts at its own tick 0 and is placed by a clip: the
+    // relation an origin names has nothing to land on, said with the
+    // existing message at the relation itself.
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.relation_invalid));
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.offset_unsupported));
+    try expectDiag(&res, .relation_invalid, 0, source, "(start close)",
+        "a phrase starts at its own tick 0 and is placed by a clip, so a relation has " ++
+            "nothing to land on inside one; write it on the lane that places the phrase");
+    // A relation's own offset rules are the relation's: `bar` is refused
+    // at the offset token and the origin is dropped.
+    try expectDiag(&res, .offset_unsupported, 0, source, "1bar",
+        "an offset in this unit is not supported yet; write it in q, t or b: (start close 1bar)");
+    try testing.expectEqual(@as(usize, 0), res.doc.phrases[0].lanes[0].origins.len);
+    try testing.expect(res.doc.phrases[0].lanes[0].origins_dropped);
+    try testing.expectEqual(@as(usize, 0), res.doc.lanes[0].origins.len);
+    try testing.expect(res.doc.lanes[0].origins_dropped);
+}
+
+test "fromSjon: a relation document the manifest has already refused still lowers as far as it goes" {
+    // The walk is total: every one of these says something — through the
+    // manifest, through a literal's own reader or through the resolver —
+    // and none of them is an assertion. The load's own `Doc.invariants` is
+    // the second half of the claim, and `load` runs it.
+    const gpa = testing.allocator;
+    const refused = [_][]const u8{
+        // A `:until` the grid cannot hold, in three units.
+        "(section :name a :at 0bar :until 1e999b)",
+        "(section :name a :at 0bar :until 1e999q)",
+        "(section :name a :at 0bar :until 1e999t)",
+        "(section :name a :at 1e999bar :dur 1bar)",
+        // An offset no tick can hold, on an edge and on a lane.
+        "(section :name a :at 0bar :dur 1bar)(section :name b :at (start a 1e999b) :dur 1bar)",
+        "(section :name a :at 0bar :until 1bar)(section :name b :at (end a 1e999t) :dur 1bar)",
+        "(cue :name \"c\" :id a :at 0bar)(cue :name \"d\" :at (at-cue a -1e999b))",
+        "(section :name a :at 0b :dur 0b)" ++
+            "(lane :name g :kind notes (note :at (start a 0b) :dur 0q :key 60))",
+        // A cue and a section under one name, each written against the
+        // other: two namespaces, one circle.
+        "(section :name a :at (at-cue a) :dur 1bar)(cue :name \"c\" :id a :at (start a))",
+        // Windows that are empty, by either key and through a relation.
+        "(section :name a :at 0b :until 0b)",
+        "(section :name a :at 0bar :dur 1bar)" ++
+            "(section :name b :at (start a 0bar) :until (end a 0bar))",
+        // A section and a cue of one name are two landmarks.
+        "(section :name k :at 1b :dur 1b)(cue :name \"k\" :id k :at 2b)" ++
+            "(section :name m :at (start k) :dur 1b)(section :name n :at (at-cue k) :dur 1b)",
+    };
+    for (refused, 0..) |form, i| {
+        const source = try std.fmt.allocPrintSentinel(gpa, "{s}{s}", .{ tide, form }, 0);
+        defer gpa.free(source);
+        errdefer std.debug.print("case {d}: {s}\n", .{ i, form });
+        var res = try load(gpa, source, null);
+        defer res.deinit();
+    }
+
+    // …and the last two say what they should: the two landmarks of one
+    // name are told apart by the relation's head.
+    var res = try load(gpa, tide ++ refused[11], null);
+    defer res.deinit();
+    try expectSilence(&res);
+    try expectWindow(&res.doc, "m", 1, 1);
+    try expectWindow(&res.doc, "n", 2, 1);
+}
+
+test "fromSjon: a landmark no form declares is SJON's not_cross_ref, and tempura adds nothing" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = tide ++
+        \\(section :name wide :at 0b :dur 64b)
+        \\(section :name ghost :at (start nowhere) :dur 1b)
+        \\(cue :name "g" :at (at-cue nobody))
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (end nowhere) :value 1.0))
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    // Three of SJON's, one at each token, and none of tempura's.
+    try testing.expectEqual(@as(usize, 3), res.diags.count(.sjon_diagnostic));
+    try testing.expectEqual(@as(usize, 3), res.diags.items().len);
+    try expectDiag(&res, .sjon_diagnostic, 0, source, "nowhere",
+        "form `start` positional argument expects `section-arg`, got `nowhere` " ++
+            "(no `(tempura/section :name …)` form declares this name)");
+
+    // The slots are dropped like bad literals; the landmark is untouched.
+    try testing.expectEqual(@as(usize, 1), res.doc.sections.len);
+    try testing.expectEqual(@as(usize, 0), res.doc.cues.len);
+    try testing.expectEqual(@as(usize, 0), res.doc.lanes[0].keyframes.len);
+}
+
+test "fromSjon: a second section of one name is SJON's duplicate_cross_ref_target, said once" {
+    const gpa = testing.allocator;
+    const source: [:0]const u8 = preamble ++
+        \\(section :name intro :at 0bar :dur 16bar)
+        \\(section :name intro :at 16bar :dur 16bar)
+        \\(scene :name outro :at 0b :dur 4b)
+    ;
+    var res = try load(gpa, source, null);
+    defer res.deinit();
+
+    // A section's `:name` is a cross-ref target now, so the duplicate is
+    // the manifest's complaint and tempura does not say it twice.
+    try testing.expectEqual(@as(usize, 0), res.diags.count(.scene_duplicate));
+    try testing.expectEqual(@as(usize, 1), res.diags.count(.sjon_diagnostic));
+    try testing.expectEqual(@as(usize, 1), res.diags.items().len);
+    try expectDiag(&res, .sjon_diagnostic, 0, source, "intro",
+        "duplicate cross-ref name `intro` on form `tempura/section`");
+}
+
 /// Every root kind at once, so a sweep over the loader walks every
 /// reader: an inline tier of EACH kind — the `(midi/…)` one conducting —
 /// with a lane bound to each, native notes, a curve with its own `:cc`,
 /// a query, a clip over a phrase, a section, a cue and a pass-through
-/// root. The two tiers are what pin `releaseTiers`: each owns an arena
-/// of its own, which a load that fails after `readTiers` must free.
+/// root — with half of the landmarks and of the content written as
+/// RELATIONS, so the sweep walks the resolver and the landing too. The
+/// two tiers are what pin `releaseTiers`: each owns an arena of its own,
+/// which a load that fails after `readTiers` must free.
 const sweep_doc: [:0]const u8 =
     \\; every root kind, so the sweep walks every reader
     \\(timeline :title "sweep" :length 2bar :conductor song)
@@ -4580,12 +6737,15 @@ const sweep_doc: [:0]const u8 =
     \\  (it/orders 0 end)
     \\  (it/pattern 0 :rows 4 (row 2 (ev 1 :fx "T96"))))
     \\(section :name intro :at 0bar :dur 1bar)
-    \\(cue :name "drop" :at 1bar)
+    \\(section :name outro :at (end intro) :until 3bar)
+    \\(cue :id drop :name "drop" :at 1bar)
+    \\(cue :name "echo" :at (at-cue drop 1b))
     \\(lane :name kick :kind notes
     \\  (note :at 0bar :dur 1q :key 36 :vel 100)
-    \\  (clip :at 1bar :phrase fill :repeat 2))
+    \\  (note :at (at-cue drop) :dur 1q :key 38 :vel 80)
+    \\  (clip :at (end intro) :phrase fill :repeat 2))
     \\(lane :name glow :kind curve :range [0 1] :cc 74
-    \\  (keyframe :at 0bar :value 0)
+    \\  (keyframe :at (start intro) :value 0)
     \\  (keyframe :at 1bar :value 1 :ease in-cubic))
     \\(lane :name piano :kind notes :from song :track 2 :ch 1)
     \\(lane :name lead :kind notes :from mod :channel 1)
@@ -4626,7 +6786,68 @@ test "fromSjon.fromSource: every allocation failure is OutOfMemory, cleanly, wit
             // every index past `readTiers` a test of `releaseTiers`.
             try testing.expectEqual(@as(usize, 1), res.doc.midi.len);
             try testing.expectEqual(@as(usize, 1), res.doc.it.len);
+            // …and it really is a document of relations, so the sweep
+            // walked the resolver: every settled relation is on it.
+            try testing.expectEqual(@as(usize, 2), res.doc.sections.len);
+            try testing.expect(res.doc.sections[1].at_rel != null);
+            try testing.expectEqualStrings("drop", res.doc.cues[0].id.?);
+            try testing.expect(res.doc.cues[1].at_rel != null);
+            try testing.expectEqual(@as(usize, 2), res.doc.lanes[0].notes.len);
+            try testing.expect(res.doc.lanes[0].notes[1].at_rel != null);
+            try testing.expect(res.doc.lanes[0].clips[0].at_rel != null);
             break;
         }
+    }
+}
+
+/// A document whose relations do NOT all resolve: a circle, a cue and two
+/// keyframes that hang off it, two landings the grid refuses, and an
+/// offset this build refuses. The report is what this one is for — a
+/// sweep over `sweep_doc` never reaches an allocation that spells a
+/// relation's complaint.
+const report_doc: [:0]const u8 = tide ++
+    \\(section :name x :at 0b :until (start y))
+    \\(section :name y :at (end x) :dur 1b)
+    \\(cue :name "a" :id a :at (at-cue b))
+    \\(cue :name "b" :id b :at (at-cue a))
+    \\(cue :name "c" :at (at-cue a))
+    \\(section :name far :at (start x 1e15q) :dur 1b)
+    \\(section :name back :at (start x -1b) :dur 1b)
+    \\(lane :name glow :kind curve
+    \\  (keyframe :at (end x 1bar) :value 1.0)
+    \\  (keyframe :at (at-cue a 1.5t) :value 0.5)
+    \\  (keyframe :at (start x 1bar) :value 0.25)
+    \\  (keyframe :at (start x 1.5t) :value 0.75))
+;
+
+test "fromSjon.fromSource: a relation that cannot resolve is swept for allocation failures too" {
+    // Goal: the same proof as the sweep above, over the path that REPORTS
+    // — a circle's path is formatted, an unresolved landmark is named,
+    // and a refused offset has its relation spelled — at EVERY
+    // allocation index, with nothing leaked.
+    const gpa = testing.allocator;
+    var schema = try Schema.load(gpa);
+    defer schema.deinit();
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(gpa, .{ .fail_index = fail_index });
+        const result = fromSource(failing.allocator(), &schema, report_doc, null);
+        if (failing.has_induced_failure) {
+            try testing.expectError(error.OutOfMemory, result);
+            continue;
+        }
+        var res = try result;
+        defer res.deinit();
+        // The fixture is worth the sweep only if it really reported: four
+        // on the circle, three that hang off it, and three refused
+        // landings — each by its own code.
+        try testing.expectEqual(@as(usize, 4), res.diags.count(.reference_cycle));
+        try testing.expectEqual(@as(usize, 3), res.diags.count(.reference_unresolved));
+        try testing.expectEqual(@as(usize, 1), res.diags.count(.position_negative));
+        try testing.expectEqual(@as(usize, 1), res.diags.count(.tick_overflow));
+        try testing.expectEqual(@as(usize, 1), res.diags.count(.offset_unsupported));
+        try testing.expectEqual(@as(usize, 1), res.diags.count(.position_not_integer));
+        break;
     }
 }

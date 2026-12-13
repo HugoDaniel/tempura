@@ -1,0 +1,12 @@
+; `remove` of a landmark that relations still name is refused — on the
+; design input (a SYMLINK to `docs/plans/tide/proposed.sjon`). The
+; document would come back with every one of those references dangling,
+; so the plan says how many stay and names the first of them in document
+; order, before anything is written. One beat is 46 126 080 ticks.
+;
+; 1. `chorus` (it opens at 24b): nine relations name it — a section's
+;    closing, seven keyframes and the launch trigger.
+(plan remove :args (a :sel (s :kinds [section] :range [1107025920 1107025921])))
+
+; 2. The `accent` cue (24b): `hit-time`'s origin is the one relation.
+(plan remove :args (a :sel (s :kinds [cue] :range [1107025920 1107025921])))

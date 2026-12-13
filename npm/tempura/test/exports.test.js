@@ -150,6 +150,7 @@ test('the wasm declares exactly the frozen tpr_* surface', () => {
     'tpr_docPtr',
     'tpr_exportScore',
     'tpr_exportScoreMap',
+    'tpr_exportScoreOrigins',
     'tpr_fileCap',
     'tpr_filePtr',
     'tpr_load',
@@ -162,11 +163,14 @@ test('the wasm declares exactly the frozen tpr_* surface', () => {
     'tpr_outPtr',
     'tpr_plan',
     'tpr_playheadPtr',
+    'tpr_revision',
     'tpr_snap',
     'tpr_text',
     'tpr_textPtr',
     'tpr_timeline',
     'tpr_timelinePtr',
+    'tpr_transaction',
+    'tpr_undo',
   ]);
 });
 

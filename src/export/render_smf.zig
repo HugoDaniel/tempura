@@ -232,10 +232,14 @@ const Render = struct {
             try renderable.append(self.gpa, i);
             try ghosts.append(self.gpa, self.ghostTrack(lane.name, ghosts.items));
         }
+        var placed_notes: std.ArrayList(usize) = .empty;
+        defer placed_notes.deinit(self.gpa);
+        try self.collectPlaced(&placed_notes);
         var new_tracks: usize = 0;
         for (ghosts.items) |g| {
             if (g == null) new_tracks += 1;
         }
+        new_tracks += placed_notes.items.len;
 
         b.format = try self.formatFor(new_tracks);
 
@@ -267,19 +271,74 @@ const Render = struct {
             }
         }
 
-        for (renderable.items, ghosts.items) |i, ghost| {
+        try self.renderDeclared(&b, track0, renderable.items, ghosts.items);
+        try self.renderPlaced(&b, track0, placed_notes.items);
+
+        return b.finish();
+    }
+
+    /// Placement lanes follow the declared ones: a placed NOTES lane is a
+    /// track of its own, and every other kind rides in the residue.
+    fn collectPlaced(self: *Render, placed_notes: *std.ArrayList(usize)) Error!void {
+        for (self.derived.lanes[self.doc.lanes.len..], self.doc.lanes.len..) |*lane, i| {
+            switch (lane.kind) {
+                .notes => try placed_notes.append(self.gpa, i),
+                .curve, .events => try self.placedResidue(lane),
+                .query, .formula => {},
+            }
+        }
+    }
+
+    /// The declared lanes, each onto its own track (or the one track).
+    fn renderDeclared(
+        self: *Render,
+        b: *Sequence.Builder,
+        track0: u32,
+        renderable: []const usize,
+        ghosts: []const ?u32,
+    ) Error!void {
+        for (renderable, ghosts) |i, ghost| {
             const lane = &self.doc.lanes[i];
             const at: u32 = if (self.opts.format0) track0 else ghost orelse
                 @intCast(b.tracks.items.len);
-            const track = try self.claimTrack(&b, lane, at, ghost != null) orelse continue;
+            const track = try self.claimTrack(b, lane, at, ghost != null) orelse continue;
             switch (lane.kind) {
-                .notes => try self.notesLane(&b, track, lane, &self.derived.lanes[i]),
-                .curve => try self.curveLane(&b, track, lane, &self.derived.lanes[i]),
-                .query, .formula => unreachable,
+                .notes => try self.notesLane(b, track, lane, &self.derived.lanes[i]),
+                .curve => try self.curveLane(b, track, lane, &self.derived.lanes[i]),
+                // `renders` refused the lane, so none of these is in the
+                // list; an `events` lane is the newest refusal.
+                .query, .formula, .events => {},
             }
         }
+    }
 
-        return b.finish();
+    /// A placed phrase's notes are music: they render exactly as a
+    /// declared native notes lane does, on a track named for the bind.
+    fn renderPlaced(
+        self: *Render,
+        b: *Sequence.Builder,
+        track0: u32,
+        placed_notes: []const usize,
+    ) Error!void {
+        for (placed_notes) |i| {
+            const index = &self.derived.lanes[i];
+            var lane: Doc.Lane = .{
+                .name = index.name,
+                .kind = .notes,
+                .target = index.target,
+                .range = null,
+                .binding = null,
+                .notes = &.{},
+                .keyframes = &.{},
+                .clips = &.{},
+                .query_src = null,
+                .expr_src = null,
+                .span = self.placedSpan(index),
+            };
+            const at: u32 = if (self.opts.format0) track0 else @intCast(b.tracks.items.len);
+            const track = try self.claimTrack(b, &lane, at, false) orelse continue;
+            try self.notesLane(b, track, &lane, index);
+        }
     }
 
     /// The track a lane renders onto: `at`, which is the one-track
@@ -342,6 +401,40 @@ const Render = struct {
         return null;
     }
 
+    /// The span a placement lane's diagnostic points at: the `(bind …)`
+    /// that placed it.
+    fn placedSpan(self: *const Render, lane: *const derive.LaneIndex) Diag.Span {
+        switch (lane.owner) {
+            .placed => |p| {
+                if (p.place < self.doc.places.len and
+                    p.bind < self.doc.places[p.place].binds.len)
+                {
+                    return self.doc.places[p.place].binds[p.bind].span;
+                }
+            },
+            .lane => {},
+        }
+        return .{ .start = 0, .end = 0 };
+    }
+
+    /// A placement lane a `.mid` cannot carry: a curve (no controller is
+    /// named for a phrase lane) and events (a file holds no points) are
+    /// `residue_only`, and the message names the placed lane.
+    fn placedResidue(self: *Render, lane: *const derive.LaneIndex) Error!void {
+        const what: []const u8 = switch (lane.kind) {
+            .curve => "curve automation is not a phrase lane's to render",
+            .events => "point events are not a file's",
+            else => return,
+        };
+        try self.diags.add(
+            .residue_only,
+            .warning,
+            self.placedSpan(lane),
+            "the placed {t} lane '{s}' rides in the residue alone: {s}",
+            .{ lane.kind, lane.name, what },
+        );
+    }
+
     /// Whether this lane becomes native events, and the diagnostic for
     /// every lane that does not.
     fn renders(self: *Render, lane: *const Doc.Lane) Error!bool {
@@ -395,6 +488,17 @@ const Render = struct {
                     "the {t} lane '{s}' is computed, and a .mid holds no query or formula: it " ++
                         "rides in the residue alone",
                     .{ lane.kind, lane.name },
+                );
+                return false;
+            },
+            .events => {
+                try self.diags.add(
+                    .residue_only,
+                    .warning,
+                    lane.span,
+                    "the events lane '{s}' writes point events through a (place …) bind, and a " ++
+                        ".mid holds no events: it rides in the residue alone",
+                    .{lane.name},
                 );
                 return false;
             },
@@ -1443,4 +1547,53 @@ test "renderSmf: every allocation failure is OutOfMemory, cleanly, with nothing 
             break;
         }
     }
+}
+
+test "renderSmf: a placed notes lane is a track, a placed curve or events lane is residue" {
+    const gpa = testing.allocator;
+    var fx = try load(gpa,
+        \\(timeline :length 8b :end hold)
+        \\(tempo-point :at 0q :us 500000)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(phrase :name jump :length 4b
+        \\  (lane :name hit :kind notes
+        \\    (note :at 0b :dur 0.25b :key 60 :vel 100))
+        \\  (lane :name return-home :kind curve
+        \\    (keyframe :at 0b :value 0 :ease hold))
+        \\  (lane :name launch :kind events
+        \\    (event :at 0b)))
+        \\(place :phrase jump :at 0b :repeat 1
+        \\  (bind :lane hit :target hitNotes)
+        \\  (bind :lane return-home :target recall)
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+    );
+    defer fx.deinit();
+
+    var out = try renderSmf(gpa, &fx.doc, &fx.derived, null, .{});
+    defer out.deinit();
+
+    // The placed notes are music: one track of their own, and a record
+    // under the placed lane's name.
+    try testing.expectEqual(@as(usize, 2), out.seq.tracks.len);
+    try testing.expectEqual(@as(usize, 1), out.lanes.len);
+    try testing.expectEqualStrings("jump.hit", out.lanes[0].lane);
+    var notes: usize = 0;
+    for (out.seq.tracks[1].events) |e| {
+        if (e.kind == .note_on and e.payload.note.key == 60) notes += 1;
+    }
+    try testing.expectEqual(@as(usize, 1), notes);
+
+    // A phrase lane's curve names no controller and a .mid holds no
+    // events: each is a residue_only warning naming the placed lane.
+    try testing.expectEqual(@as(usize, 2), out.diags.count(.residue_only));
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.diags.items()[0].message,
+        "jump.return-home",
+    ) != null);
+    try testing.expect(std.mem.indexOf(
+        u8,
+        out.diags.items()[1].message,
+        "jump.launch",
+    ) != null);
 }

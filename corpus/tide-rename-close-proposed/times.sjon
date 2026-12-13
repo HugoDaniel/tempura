@@ -1,0 +1,21 @@
+; The Tide proposal with `close` renamed to `intake` and moved to stand
+; after `chorus` — ONE transaction's output: `tempura edit --ops` over
+; `docs/plans/tide/proposed.sjon`, the rename then the reorder, each
+; planned over the document the other produced. Checked in byte for byte
+; (`src/edit/transaction.zig`'s tests and the node test
+; `transaction.test.js` hold the engine and the wasm to this file), so a
+; drift in the splice fails here first.
+;
+; The probes bracket the cut the way `corpus/tide-rename-close`'s do --
+; that case reads the plan's hand-written "absolute" twin of this
+; document -- and both export the same three scenes in the same order,
+; `wide`, `chorus`, `intake`: what the plan's "Rename Close to Intake,
+; retarget references, reorder its declaration and preserve values" comes
+; to.
+(export-score)
+(at :tick 1060899840)
+(at :tick 1107025920)
+(at :tick 1153152000)
+(at :tick 1199278080)
+(at :tick 1291530240)
+(at :tick 1406845440)

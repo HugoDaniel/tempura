@@ -15,12 +15,23 @@
 //! `fromSjon.contentEnd` for plan 02's `:length` default, so that the
 //! map a `Doc` gets here is the map `fromSource` gave it. Two readings
 //! of one rule is one reading too many.
+//!
+//! Relations — a position written against a landmark — are RESOLVED once,
+//! in the document layer (`time/Relations.zig`, run by `doc/fromSjon.zig`
+//! at the end of its walk), and a `Doc` carries the settled ticks with the
+//! authored relation beside each. This file only PUBLISHES them, on
+//! `Derived.relations`: every landmark's two edges and every content slot
+//! a relation placed, built from the finished value and never recomputed.
 
 const std = @import("std");
 const testing = std.testing;
 
 const Diag = @import("../Diag.zig");
+const Schema = @import("../Schema.zig");
+const checks = @import("../doc/checks.zig");
 const Grid = @import("Grid.zig");
+const Pos = @import("Pos.zig");
+const rel = @import("Relations.zig");
 const tm = @import("TimeMap.zig");
 const value = @import("../doc/Value.zig");
 const bridge_smf = @import("../doc/bridge_smf.zig");
@@ -43,6 +54,173 @@ pub const Section = struct { name: []const u8, at: i64, dur: i64 };
 
 /// A named point, in ticks.
 pub const Cue = struct { name: []const u8, at: i64 };
+
+/// One edge of a landmark, settled: the tick, and what produced it.
+pub const LandmarkEdge = struct {
+    tick: i64,
+    /// The relation the edge was written as, when one did — carrying its
+    /// own spans: the form, the landmark's token, the offset's. Null for
+    /// a literal, and for a section end closed by `:dur`.
+    rel: ?rel.Relation = null,
+    /// A section's `:until` as its author wrote it, when the edge is that
+    /// and a literal. Null for every other edge: a document keeps no
+    /// spelling for a literal `:at`, whose tick the printer re-spells.
+    until: ?Pos.Literal = null,
+};
+
+/// One section as a landmark: both its edges, and where it was declared.
+pub const SectionLandmark = struct {
+    name: []const u8,
+    /// The `(section …)` form — the landmark's declaration.
+    span: Diag.Span,
+    start: LandmarkEdge,
+    end: LandmarkEdge,
+};
+
+/// One cue as a landmark.
+pub const CueLandmark = struct {
+    /// The `:id` an `(at-cue …)` lands on. Null for a cue nothing can name.
+    id: ?[]const u8,
+    /// The `(cue …)` form — the landmark's declaration.
+    span: Diag.Span,
+    at: LandmarkEdge,
+};
+
+/// One content slot that was written as a relation — a note's,
+/// keyframe's, clip's, placement's or origin's `:at`/edge — and where it
+/// landed. `place` and the two origin kinds are APPENDED: a document
+/// without one encodes exactly as it always did.
+pub const ContentSlot = struct {
+    kind: Kind,
+    /// Which lane, phrase lane or placement holds the item.
+    owner: Owner,
+    /// The item's position among its own kind on that lane, or — for a
+    /// placement — its index in `Doc.places` (which `owner` also names),
+    /// and for an origin the origin's index in its lane's `origins`.
+    index: usize,
+    /// The item's own form: a `(note …)`, a `(keyframe …)`, a `(clip …)`,
+    /// a `(place …)` or the whole `(since …)` / `(progress …)` origin.
+    span: Diag.Span,
+    /// The relation as written: its edge, the landmark it names, and the
+    /// three spans that contribute to the landing — the form, the
+    /// landmark's token, the offset's (empty when none was written).
+    rel: rel.Relation,
+    /// Where the relation landed.
+    tick: i64,
+    /// The form that declared the landmark: a `(section …)` or `(cue …)`.
+    /// Empty for a landmark the document never declared, which only a
+    /// value built by hand can hold — a load says so and drops the slot.
+    landmark: Diag.Span,
+
+    pub const Kind = enum { note, keyframe, clip, place, origin_from, origin_until };
+
+    pub const Owner = union(enum) {
+        /// A lane of the timeline, by its position in `Derived.lanes`.
+        lane: usize,
+        /// A phrase's lane: the phrase by its position in `Doc.phrases`,
+        /// then the lane inside it. A LOADED document never has one — the
+        /// document layer refuses a relation inside a phrase — so this is
+        /// a value built by hand.
+        phrase: struct { phrase: usize, lane: usize },
+        /// A placement, by its position in `Doc.places`.
+        place: usize,
+    };
+};
+
+/// The document's relations, published: every landmark with its settled
+/// edges, and every content slot a relation placed.
+///
+/// Built once, in `derive`, from the finished `Doc` — which carries the
+/// relations the document layer resolved — and never recomputed: edits,
+/// queries, the exporter and the wasm hosts all read THIS, so a document
+/// has one answer to "what sits where, and against what" however many of
+/// them ask. Nothing here is a diagnostic: a relation that did not
+/// resolve was said at load, and its slot is not in the document.
+pub const RelationTable = struct {
+    /// One per section, in document order.
+    sections: []SectionLandmark = &.{},
+    /// One per cue, in document order.
+    cues: []CueLandmark = &.{},
+    /// In document order: each lane of the timeline in turn — its notes,
+    /// then its keyframes, then its clips — then each phrase's lanes the
+    /// same way, then every placement's `:at`, then every formula lane's
+    /// origins' `from` and `until` edges.
+    content: []ContentSlot = &.{},
+
+    /// The first section declared under `name` — the landmark a relation
+    /// resolves to — or null.
+    pub fn section(self: *const RelationTable, name: []const u8) ?*const SectionLandmark {
+        for (self.sections) |*s| {
+            if (std.mem.eql(u8, s.name, name)) return s;
+        }
+        return null;
+    }
+
+    /// The first cue declared under `id` — the landmark a relation
+    /// resolves to — or null.
+    pub fn cue(self: *const RelationTable, id: []const u8) ?*const CueLandmark {
+        for (self.cues) |*c| {
+            const declared = c.id orelse continue;
+            if (std.mem.eql(u8, declared, id)) return c;
+        }
+        return null;
+    }
+
+    /// The table's contract, asserted where it is made: every tick is the
+    /// one `sections` and `cues` carry, every span runs forward, every
+    /// relation names a landmark, and every content slot sits on the grid
+    /// in a lane of the derivation.
+    fn invariants(
+        self: *const RelationTable,
+        sections: []const Section,
+        cues: []const Cue,
+        lane_count: usize,
+    ) void {
+        std.debug.assert(self.sections.len == sections.len);
+        for (self.sections, sections) |landmark, s| {
+            spanOk(landmark.span);
+            edgeOk(landmark.start);
+            edgeOk(landmark.end);
+            std.debug.assert(landmark.start.tick == s.at);
+            std.debug.assert(landmark.end.tick == s.at + s.dur);
+        }
+        std.debug.assert(self.cues.len == cues.len);
+        for (self.cues, cues) |landmark, c| {
+            spanOk(landmark.span);
+            edgeOk(landmark.at);
+            std.debug.assert(landmark.at.tick == c.at);
+        }
+        for (self.content) |p| {
+            spanOk(p.span);
+            spanOk(p.landmark);
+            p.rel.invariants();
+            std.debug.assert(p.tick >= 0 and p.tick <= Grid.MAX_TICK);
+            if (p.owner == .lane) std.debug.assert(p.owner.lane < lane_count);
+        }
+    }
+
+    fn spanOk(span: Diag.Span) void {
+        std.debug.assert(span.start <= span.end);
+    }
+
+    fn edgeOk(e: LandmarkEdge) void {
+        if (e.rel) |r| r.invariants();
+    }
+};
+
+/// What placed one emitted write, when a clip or a `(place …)` did.
+///
+/// `child` is the item's index among its own kind on the phrase lane (a
+/// note, a keyframe or an event), and `repeat` is which play of the
+/// phrase it came from — the two facts a repeat expansion otherwise
+/// loses. A legacy clip's onsets and steps carry `clip` origins too, so
+/// every placed write on the timeline says what placed it; a lane's own
+/// content, a bound lane's and a synthetic one's are `.none`.
+pub const Origin = union(enum) {
+    none,
+    clip: struct { clip: u32, child: u32, repeat: u32 },
+    placed: struct { place: u32, bind: u32, child: u32, repeat: u32 },
+};
 
 /// One note, placed: the document's own notes and every note a clip put
 /// on the timeline, in one list.
@@ -70,6 +248,8 @@ pub const Onset = struct {
     /// bound lane, whose content lives in the anchor. Zero for an onset
     /// a test built without one.
     span: Diag.Span = .{ .start = 0, .end = 0 },
+    /// What placed this write, when a clip or a `(place …)` did.
+    origin: Origin = .none,
 };
 
 /// One point on a curve lane — a keyframe of plan 02 with its tick
@@ -83,6 +263,8 @@ pub const Step = struct {
     /// note: the `(keyframe …)` span, the phrase keyframe's span a clip
     /// placed, or the lane's own span for a bound lane.
     span: Diag.Span = .{ .start = 0, .end = 0 },
+    /// What placed this write, when a clip or a `(place …)` did.
+    origin: Origin = .none,
 };
 
 /// One lane's content, placed.
@@ -94,6 +276,27 @@ pub const LaneIndex = struct {
     bound: bool,
     onsets: []Onset,
     steps: []Step,
+    /// What drives this lane: a declared `(lane …)` by its index in
+    /// `Doc.lanes`, or one binding of one `(place …)`. The default names
+    /// lane 0 so a test's literal lane — and every pre-placement
+    /// initialiser — needs no change; `derive` fills it in for real.
+    owner: Owner = .{ .lane = 0 },
+    /// The pacer target this lane writes: a declared lane's `:target`, a
+    /// placement lane's the bind's. A placement lane's is never empty.
+    target: []const u8 = "",
+    /// An events lane's bind `:output` and `:idle`, copied from the
+    /// document; null for every other lane and for a declared events
+    /// lane, which writes nothing.
+    output: ?value.EventOutput = null,
+    idle: ?value.Idle = null,
+
+    /// A lane's owner, as the wire and every consumer spells it.
+    pub const Owner = union(enum) {
+        /// A declared `(lane …)`, by its index in `Doc.lanes`.
+        lane: u32,
+        /// One bind of one `(place …)`, by document order.
+        placed: struct { place: u32, bind: u32 },
+    };
 
     /// One lane's tables: onsets in `onsetBefore`'s total order, steps by
     /// tick, and every tick on the grid's magnitude, `|tick| ≤ MAX_TICK`.
@@ -138,6 +341,10 @@ pub const Derived = struct {
     rowmap: ?walk.RowMap,
     /// What the derivation found wrong, in the order it found it.
     diags: Diag.List,
+    /// The document's landmarks and the relations that landed on them
+    /// (`RelationTable`): read by edits, queries, the exporter and the
+    /// wasm hosts.
+    relations: RelationTable = .{},
     arena: std.heap.ArenaAllocator,
 
     /// Frees the map, the walk, the report and every name, onset and step
@@ -158,6 +365,42 @@ pub const Derived = struct {
     pub fn invariants(self: *const Derived) void {
         self.map.invariants();
         for (self.lanes) |*l| l.invariants();
+        for (self.lanes) |*l| {
+            switch (l.owner) {
+                .lane => |li| std.debug.assert(li < self.lanes.len),
+                // A placement lane writes the bind's target, and a bind
+                // always names one.
+                .placed => std.debug.assert(l.target.len != 0),
+            }
+            // Every placed write names the placement and binding that
+            // emitted it — and that lane exists, which is what makes the
+            // named placement and bind exist too.
+            for (l.onsets) |o| self.originOk(o.origin, l);
+            for (l.steps) |s| self.originOk(s.origin, l);
+        }
+        self.relations.invariants(self.sections, self.cues, self.lanes.len);
+    }
+
+    /// `origin`'s contract on `lane`: a clip's content sits on a declared
+    /// lane, a placement's on the one lane that binding derived, and a
+    /// placement origin names a lane of this derivation.
+    fn originOk(self: *const Derived, origin: Origin, lane: *const LaneIndex) void {
+        switch (origin) {
+            .none => {},
+            .clip => std.debug.assert(std.meta.activeTag(lane.owner) == .lane),
+            .placed => |p| {
+                std.debug.assert(std.meta.activeTag(lane.owner) == .placed);
+                std.debug.assert(lane.owner.placed.place == p.place);
+                std.debug.assert(lane.owner.placed.bind == p.bind);
+                var found = false;
+                for (self.lanes) |other| {
+                    if (std.meta.activeTag(other.owner) != .placed) continue;
+                    if (other.owner.placed.place == p.place and
+                        other.owner.placed.bind == p.bind) found = true;
+                }
+                std.debug.assert(found);
+            },
+        }
     }
 
     /// The lane named `name`, or null.
@@ -224,6 +467,7 @@ pub fn derive(gpa: std.mem.Allocator, doc: *const Doc) Error!Derived {
     for (doc.cues, cues) |src, *dst| {
         dst.* = .{ .name = try arena.dupe(u8, src.name), .at = src.at };
     }
+    const relations = try relationTable(arena, doc);
     const lanes = try laneTable(gpa, arena, doc, &diags, &rowmap);
 
     // Plan 02's `:length` default — "the end of the last event or clip,
@@ -251,10 +495,184 @@ pub fn derive(gpa: std.mem.Allocator, doc: *const Doc) Error!Derived {
         .lanes = lanes,
         .rowmap = rowmap,
         .diags = diags,
+        .relations = relations,
         .arena = arena_state,
     };
     derived.invariants();
     return derived;
+}
+
+// ---- the relations ----
+
+/// The document's relations from the finished value: each section's and
+/// cue's edges, then every content slot that carries a relation. Names are
+/// the derivation's own copies, as the sections' and the lanes' are; the
+/// spans stay the document's, which is what a host edits against.
+fn relationTable(arena: std.mem.Allocator, doc: *const Doc) Error!RelationTable {
+    const sections = try arena.alloc(SectionLandmark, doc.sections.len);
+    for (doc.sections, sections) |src, *dst| {
+        var end = LandmarkEdge{ .tick = src.at +| src.dur };
+        if (src.until) |until| switch (until) {
+            .literal => |lit| end.until = lit,
+            .relation => |r| end.rel = try copyRelation(arena, r),
+        };
+        dst.* = .{
+            .name = try arena.dupe(u8, src.name),
+            .span = src.span,
+            .start = .{ .tick = src.at, .rel = try copyRelation(arena, src.at_rel) },
+            .end = end,
+        };
+    }
+    const cues = try arena.alloc(CueLandmark, doc.cues.len);
+    for (doc.cues, cues) |src, *dst| {
+        const id = if (src.id) |text| try arena.dupe(u8, text) else null;
+        dst.* = .{
+            .id = id,
+            .span = src.span,
+            .at = .{ .tick = src.at, .rel = try copyRelation(arena, src.at_rel) },
+        };
+    }
+
+    var content: std.ArrayList(ContentSlot) = .empty;
+    for (doc.lanes, 0..) |*lane, li| {
+        try laneContent(arena, &content, lane, .{ .lane = li }, doc);
+    }
+    for (doc.phrases, 0..) |*phrase, pi| {
+        for (phrase.lanes, 0..) |*lane, li| {
+            const owner: ContentSlot.Owner = .{ .phrase = .{ .phrase = pi, .lane = li } };
+            try laneContent(arena, &content, lane, owner, doc);
+        }
+    }
+    try appendPlacedContent(arena, &content, doc);
+    return .{
+        .sections = sections,
+        .cues = cues,
+        .content = try content.toOwnedSlice(arena),
+    };
+}
+
+/// The two relation kinds APPENDED to the table, in document order:
+/// every placement's `:at`, then every formula lane's origins' two ends.
+/// A document with neither writes exactly the content it always did.
+fn appendPlacedContent(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(ContentSlot),
+    doc: *const Doc,
+) Error!void {
+    for (doc.places, 0..) |*place, i| {
+        try addSlot(
+            arena,
+            out,
+            .place,
+            .{ .place = i },
+            i,
+            place.span,
+            place.at,
+            place.at_rel,
+            doc,
+        );
+    }
+    for (doc.lanes, 0..) |*lane, li| {
+        for (lane.origins, 0..) |origin, oi| {
+            try addSlot(
+                arena,
+                out,
+                .origin_from,
+                .{ .lane = li },
+                oi,
+                origin.span,
+                origin.from_tick,
+                origin.from,
+                doc,
+            );
+            try addSlot(
+                arena,
+                out,
+                .origin_until,
+                .{ .lane = li },
+                oi,
+                origin.span,
+                origin.until_tick,
+                origin.until,
+                doc,
+            );
+        }
+    }
+}
+
+/// The slots of one lane: its notes, keyframes and clips that carry a
+/// relation, in that order.
+fn laneContent(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(ContentSlot),
+    lane: *const value.Lane,
+    owner: ContentSlot.Owner,
+    doc: *const Doc,
+) Error!void {
+    for (lane.notes, 0..) |n, i| {
+        try addSlot(arena, out, .note, owner, i, n.span, n.at, n.at_rel, doc);
+    }
+    for (lane.keyframes, 0..) |k, i| {
+        try addSlot(arena, out, .keyframe, owner, i, k.span, k.at, k.at_rel, doc);
+    }
+    for (lane.clips, 0..) |c, i| {
+        try addSlot(arena, out, .clip, owner, i, c.span, c.at, c.at_rel, doc);
+    }
+}
+
+/// One content slot's record, if its position was written as a relation.
+fn addSlot(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(ContentSlot),
+    kind: ContentSlot.Kind,
+    owner: ContentSlot.Owner,
+    index: usize,
+    span: Diag.Span,
+    at: i64,
+    relation: ?rel.Relation,
+    doc: *const Doc,
+) Error!void {
+    const src = relation orelse return;
+    try out.append(arena, .{
+        .kind = kind,
+        .owner = owner,
+        .index = index,
+        .span = span,
+        .rel = (try copyRelation(arena, src)).?,
+        .tick = at,
+        .landmark = landmarkSpan(doc, src),
+    });
+}
+
+/// The form that declared the landmark `r` names — the first of its name,
+/// which is the one the resolver settled it against. Empty for a landmark
+/// the document never declared, which only a value built by hand holds.
+fn landmarkSpan(doc: *const Doc, r: rel.Relation) Diag.Span {
+    if (r.edge == .at_cue) {
+        for (doc.cues) |c| {
+            const id = c.id orelse continue;
+            if (std.mem.eql(u8, id, r.target)) return c.span;
+        }
+        return .{ .start = 0, .end = 0 };
+    }
+    for (doc.sections) |sec| {
+        if (std.mem.eql(u8, sec.name, r.target)) return sec.span;
+    }
+    return .{ .start = 0, .end = 0 };
+}
+
+/// A relation whose `target` is the derivation's own copy; the spans are
+/// the document's.
+fn copyRelation(arena: std.mem.Allocator, r: ?rel.Relation) Error!?rel.Relation {
+    const src = r orelse return null;
+    return .{
+        .edge = src.edge,
+        .target = try arena.dupe(u8, src.target),
+        .offset = src.offset,
+        .span = src.span,
+        .target_span = src.target_span,
+        .offset_span = src.offset_span,
+    };
 }
 
 // ---- the conductor ----
@@ -346,7 +764,11 @@ fn sayPlaceholder(diags: *Diag.List, anchor: *const value.Anchor) Error!void {
 
 // ---- the lanes ----
 
-/// One `LaneIndex` per lane, in document order.
+/// One `LaneIndex` per declared lane in document order, then one per
+/// placement BINDING — placements in document order, binds in binding
+/// order. The declared half stays index-parallel to `Doc.lanes`, which
+/// the edit engine and the exporters rely on; the placed half follows it
+/// and is what a `(place …)` writes through.
 fn laneTable(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -354,8 +776,14 @@ fn laneTable(
     diags: *Diag.List,
     rowmap: *?walk.RowMap,
 ) Error![]LaneIndex {
-    const out = try arena.alloc(LaneIndex, doc.lanes.len);
-    for (doc.lanes, out) |*src, *dst| {
+    // A document whose placements break a load rule places nothing: the
+    // same rule the loader reports, asked again here because the
+    // derivation must not put content on the timeline that a valid score
+    // could not have.
+    const place_ok = try placementsPlace(gpa, doc);
+    const placed = if (place_ok) placementLaneCount(doc) else 0;
+    const out = try arena.alloc(LaneIndex, doc.lanes.len + placed);
+    for (doc.lanes, 0..) |*src, i| {
         var onsets: std.ArrayList(Onset) = .empty;
         var steps: std.ArrayList(Step) = .empty;
 
@@ -378,20 +806,138 @@ fn laneTable(
                 .ease_src = try arena.dupe(u8, k.ease_src),
                 .span = k.span,
             });
-            for (src.clips) |c| try place(arena, doc, src, c, &onsets, &steps, diags);
+            for (src.clips, 0..) |c, ci| try expand(
+                arena,
+                doc,
+                src,
+                c,
+                .{ .clip = @intCast(ci) },
+                &onsets,
+                &steps,
+                diags,
+            );
         }
 
         std.mem.sort(Onset, onsets.items, {}, onsetBefore);
         std.mem.sort(Step, steps.items, {}, stepBefore);
-        dst.* = .{
+        out[i] = .{
             .name = try arena.dupe(u8, src.name),
             .kind = src.kind,
             .bound = src.binding != null,
             .onsets = try onsets.toOwnedSlice(arena),
             .steps = try steps.toOwnedSlice(arena),
+            .owner = .{ .lane = @intCast(i) },
+            .target = try arena.dupe(u8, src.target),
         };
     }
+    if (place_ok) try placedLanes(arena, doc, diags, out[doc.lanes.len..]);
     return out;
+}
+
+/// Whether the document's placements pass the rules the loader states
+/// over them — bind completeness and kinds, `:output` / `:idle`, arity,
+/// the runtime's advertised outputs and the writers that would fight —
+/// AND every placed phrase lane's children agree with its kind. A
+/// document with a failing placement derives none of them, the way a
+/// bind naming no lane already places nothing.
+fn placementsPlace(gpa: std.mem.Allocator, doc: *const Doc) Error!bool {
+    if (doc.places.len == 0) return true;
+    for (doc.places) |place| {
+        const phrase = doc.phraseByName(place.phrase) orelse continue;
+        for (phrase.lanes) |lane| {
+            // The one rule a form-at-a-time schema cannot see: an events
+            // lane holds only events, and no other kind holds one.
+            const mixed = if (lane.kind == .events)
+                lane.notes.len != 0 or lane.keyframes.len != 0 or lane.clips.len != 0
+            else
+                lane.events.len != 0;
+            if (mixed) return false;
+        }
+    }
+    var probe: Diag.List = .init(gpa);
+    defer probe.deinit();
+    try checks.placeBindings(&probe, doc, .{
+        .packet = Schema.pacer_trigger_outputs.packet,
+        .age = Schema.pacer_trigger_outputs.age,
+    });
+    return !probe.hasErrors();
+}
+
+/// How many placement lanes a document derives: one per bind whose phrase
+/// and phrase lane resolve to placeable content. A bind the document
+/// layer refused (`bind_lane_missing`, `bind_lane_kind`) places nothing,
+/// exactly as a clip naming a missing phrase does.
+fn placementLaneCount(doc: *const Doc) usize {
+    var n: usize = 0;
+    for (doc.places) |place| {
+        const phrase = doc.phraseByName(place.phrase) orelse continue;
+        for (place.binds) |bind| {
+            const src = laneOf(phrase, bind.lane) orelse continue;
+            if (src.kind == .query or src.kind == .formula) continue;
+            n += 1;
+        }
+    }
+    return n;
+}
+
+/// The placement lanes, in document then binding order: each is the
+/// phrase lane's own content placed by the bind's placement, once per
+/// repeat, writing the bind's target.
+fn placedLanes(
+    arena: std.mem.Allocator,
+    doc: *const Doc,
+    diags: *Diag.List,
+    out: []LaneIndex,
+) Error!void {
+    var n: usize = 0;
+    for (doc.places, 0..) |place, pi| {
+        const phrase = doc.phraseByName(place.phrase) orelse continue;
+        for (place.binds, 0..) |bind, bi| {
+            const src = laneOf(phrase, bind.lane) orelse continue;
+            if (src.kind == .query or src.kind == .formula) continue;
+
+            var onsets: std.ArrayList(Onset) = .empty;
+            var steps: std.ArrayList(Step) = .empty;
+            // The clip a placement is equivalent to — the same window,
+            // transpose and span — so one expansion rule places both.
+            const clip: value.Clip = .{
+                .at = place.at,
+                .at_rel = place.at_rel,
+                .phrase = place.phrase,
+                .repeat = place.repeat,
+                .offset = 0,
+                .length = null,
+                .transpose = 0,
+                .span = place.span,
+            };
+            try expand(
+                arena,
+                doc,
+                src,
+                clip,
+                .{ .placed = .{ .place = @intCast(pi), .bind = @intCast(bi) } },
+                &onsets,
+                &steps,
+                diags,
+            );
+            std.mem.sort(Onset, onsets.items, {}, onsetBefore);
+            std.mem.sort(Step, steps.items, {}, stepBefore);
+
+            out[n] = .{
+                .name = try std.fmt.allocPrint(arena, "{s}.{s}", .{ place.phrase, bind.lane }),
+                .kind = src.kind,
+                .bound = false,
+                .onsets = try onsets.toOwnedSlice(arena),
+                .steps = try steps.toOwnedSlice(arena),
+                .owner = .{ .placed = .{ .place = @intCast(pi), .bind = @intCast(bi) } },
+                .target = try arena.dupe(u8, bind.target),
+                .output = bind.output,
+                .idle = bind.idle,
+            };
+            n += 1;
+        }
+    }
+    std.debug.assert(n == out.len);
 }
 
 /// A bound lane's content: the anchor's, read through `doc/`'s bridges
@@ -480,8 +1026,9 @@ fn boundSmf(
             }
         },
         // A `query` or a `formula` lane cannot bind
-        // (`bound_kind_invalid`, the document's own check).
-        .query, .formula => {},
+        // (`bound_kind_invalid`, the document's own check), and an
+        // `events` lane writes through a `(place …)`, never an anchor.
+        .query, .formula, .events => {},
     }
     if (past_ceiling > 0) try diags.add(
         .tick_overflow,
@@ -525,7 +1072,7 @@ fn boundIt(
                 try steps.append(arena, normalised(at, s.value, lane.span));
             }
         },
-        .query, .formula => {},
+        .query, .formula, .events => {},
     }
 }
 
@@ -631,11 +1178,18 @@ fn itTier(doc: *const Doc, id: value.AnchorId) ?*const value.ItTier {
 /// — the window's end, or the ceiling, whichever comes first — so the
 /// loop runs once per repeat that places something and never once per
 /// repeat the document asked for.
-fn place(
+///
+/// The ceiling is not a bound a host can pay for, though (`MAX_PLACED`):
+/// before the loop allocates anything for the lane, the repeats that
+/// would place something are counted against it, item for item, and past
+/// it the lane places nothing and says `expansion_limit` — for a clip as
+/// for a placement, the one rule placing both.
+fn expand(
     arena: std.mem.Allocator,
     doc: *const Doc,
     lane: *const value.Lane,
     clip: value.Clip,
+    placer: Placer,
     onsets: *std.ArrayList(Onset),
     steps: *std.ArrayList(Step),
     diags: *Diag.List,
@@ -663,42 +1217,155 @@ fn place(
     // stops there — and `length · r` stays under `last + length`, which
     // is the bound that makes the multiply safe.
     const repeats = @min(repeat, @divFloor(last, phrase.length) + 1);
+    // Said first, and alone: past the limit nothing is placed, so the
+    // ceiling's "the ones past it are not placed" would be half of a lie.
+    if (overLimit(repeats, from)) {
+        try diags.add(
+            .expansion_limit,
+            .err,
+            clip.span,
+            "this {s}'s repeats would place {d} items on one lane, past the {d} this build " ++
+                "derives; nothing is placed here — a smaller :repeat, or a shorter phrase",
+            .{ placer.head(), repeats *| itemsOf(from), MAX_PLACED },
+        );
+        return;
+    }
     if (repeats < repeat and window_end > reach) try diags.add(
         .tick_overflow,
         .err,
         clip.span,
-        "this clip's repeats reach past the grid ceiling {d}; the ones past it are not placed",
-        .{Grid.MAX_TICK},
+        "this {s}'s repeats reach past the grid ceiling {d}; the ones past it are not placed",
+        .{ placer.head(), Grid.MAX_TICK },
     );
 
     var r: i64 = 0;
     while (r < repeats) : (r += 1) {
-        const base = phrase.length * r;
-        for (from.notes) |n| {
-            const at = placedTick(base + n.at, clip, window_end) orelse continue;
-            try onsets.append(arena, .{
-                .tick = at,
-                .dur = n.dur,
-                .key = transposed(n.key, clip.transpose),
-                .vel = n.vel,
-                .ch = n.ch,
-                .off_vel = n.off_vel,
-                // The phrase note is the node the onset came from; the
-                // repeat that placed it changes WHERE, not what.
-                .span = n.span,
-            });
-        }
-        for (from.keyframes) |k| {
-            const at = placedTick(base + k.at, clip, window_end) orelse continue;
-            try steps.append(arena, .{
-                .tick = at,
-                .value = k.value,
-                .ncomp = k.ncomp,
-                .ease_src = try arena.dupe(u8, k.ease_src),
-                .span = k.span,
-            });
-        }
+        try appendRepeat(
+            arena,
+            from,
+            clip,
+            window_end,
+            phrase.length * r,
+            placer,
+            r,
+            onsets,
+            steps,
+        );
     }
+}
+
+/// The most items one clip or one placement derives for one lane.
+///
+/// `:repeat` has no maximum in the manifest, and the grid's ceiling is too
+/// far away to be a bound a host can pay for: four thousand million repeats
+/// of an eight-beat phrase let twenty-four million of them land on it, in a
+/// sixteen-beat piece — three gigabytes, and an out of memory in the wasm.
+/// A million is past anything a document spells (the doc zone holds a
+/// megabyte, and no item is under ten bytes) and a fortieth of that. It is
+/// checked BEFORE the loop allocates a byte for the lane
+/// (`time/derive.zig`'s `expand`).
+pub const MAX_PLACED: i64 = 1 << 20;
+
+/// How many items one play of the phrase lane places at most: its notes,
+/// keyframes and point events.
+fn itemsOf(from: *const value.Lane) i64 {
+    return @intCast(from.notes.len + from.keyframes.len + from.events.len);
+}
+
+/// Whether `repeats` plays of this lane would place past `MAX_PLACED` —
+/// every item once per repeat, which is the most the loop would append.
+/// The division, not the product: neither operand is bounded alone.
+fn overLimit(repeats: i64, from: *const value.Lane) bool {
+    const items = itemsOf(from);
+    if (items == 0) return false;
+    return repeats > @divTrunc(MAX_PLACED, items);
+}
+
+/// One play of the phrase: its notes, keyframes and point events, each
+/// placed by the one window rule and each carrying where it came from.
+fn appendRepeat(
+    arena: std.mem.Allocator,
+    from: *const value.Lane,
+    clip: value.Clip,
+    window_end: i64,
+    base: i64,
+    placer: Placer,
+    repeat: i64,
+    onsets: *std.ArrayList(Onset),
+    steps: *std.ArrayList(Step),
+) Error!void {
+    for (from.notes, 0..) |n, ci| {
+        const at = placedTick(base + n.at, clip, window_end) orelse continue;
+        try onsets.append(arena, .{
+            .tick = at,
+            .dur = n.dur,
+            .key = transposed(n.key, clip.transpose),
+            .vel = n.vel,
+            .ch = n.ch,
+            .off_vel = n.off_vel,
+            // The phrase note is the node the onset came from; the
+            // repeat that placed it changes WHERE, not what.
+            .span = n.span,
+            .origin = itemOrigin(placer, ci, repeat),
+        });
+    }
+    for (from.keyframes, 0..) |k, ci| {
+        const at = placedTick(base + k.at, clip, window_end) orelse continue;
+        try steps.append(arena, .{
+            .tick = at,
+            .value = k.value,
+            .ncomp = k.ncomp,
+            .ease_src = try arena.dupe(u8, k.ease_src),
+            .span = k.span,
+            .origin = itemOrigin(placer, ci, repeat),
+        });
+    }
+    // A point event has neither key nor velocity nor duration: the
+    // trigger reads the tick alone, so the onset that carries it says
+    // only where it is and what placed it.
+    for (from.events, 0..) |e, ci| {
+        const at = placedTick(base + e.at, clip, window_end) orelse continue;
+        try onsets.append(arena, .{
+            .tick = at,
+            .dur = 0,
+            .key = 0,
+            .vel = 0,
+            .span = e.span,
+            .origin = itemOrigin(placer, ci, repeat),
+        });
+    }
+}
+
+/// What is doing the placing: a `(clip …)` by its index on its lane, or
+/// one binding of one `(place …)` by document order.
+const Placer = union(enum) {
+    clip: u32,
+    placed: struct { place: u32, bind: u32 },
+
+    /// The word a message names the placer by.
+    fn head(self: Placer) []const u8 {
+        return switch (self) {
+            .clip => "clip",
+            .placed => "placement",
+        };
+    }
+};
+
+/// The origin one item of a placed phrase carries: which placer, the
+/// item's index among its own kind on the phrase lane, and which play of
+/// the phrase.
+fn itemOrigin(placer: Placer, child: usize, repeat: i64) Origin {
+    const c: u32 = @intCast(child);
+    const r: u32 = @intCast(repeat);
+    return switch (placer) {
+        .clip => |ci| .{ .clip = .{ .clip = ci, .child = c, .repeat = r } },
+        .placed => |pb| .{ .placed = .{
+            .place = pb.place,
+            .bind = pb.bind,
+            .child = c,
+            .repeat = r,
+        } },
+    };
 }
 
 /// Where a source tick lands, or null when the window or the grid
@@ -897,10 +1564,38 @@ test "derive: a native notes lane, its clip expanded by :repeat and :transpose" 
     try testing.expectEqualSlices(Onset, &.{
         .{ .tick = 0, .dur = 23_063_040, .key = 36, .vel = 110, .span = span },
         .{ .tick = 46_126_080, .dur = 23_063_040, .key = 38, .vel = 90, .span = span },
-        .{ .tick = 184_504_320, .dur = 11_531_520, .key = 50, .vel = 100, .span = span },
-        .{ .tick = 207_567_360, .dur = 11_531_520, .key = 50, .vel = 80, .span = span },
-        .{ .tick = 230_630_400, .dur = 11_531_520, .key = 50, .vel = 100, .span = span },
-        .{ .tick = 253_693_440, .dur = 11_531_520, .key = 50, .vel = 80, .span = span },
+        .{
+            .tick = 184_504_320,
+            .dur = 11_531_520,
+            .key = 50,
+            .vel = 100,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 0, .repeat = 0 } },
+        },
+        .{
+            .tick = 207_567_360,
+            .dur = 11_531_520,
+            .key = 50,
+            .vel = 80,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 1, .repeat = 0 } },
+        },
+        .{
+            .tick = 230_630_400,
+            .dur = 11_531_520,
+            .key = 50,
+            .vel = 100,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 0, .repeat = 1 } },
+        },
+        .{
+            .tick = 253_693_440,
+            .dur = 11_531_520,
+            .key = 50,
+            .vel = 80,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 1, .repeat = 1 } },
+        },
     }, lane.onsets);
 }
 
@@ -1002,6 +1697,7 @@ test "derive: an onset carries its note's :ch and :off-vel, through a clip too" 
             .ch = 9,
             .off_vel = 7,
             .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 0, .repeat = 0 } },
         },
     }, lane.onsets);
 }
@@ -1089,8 +1785,22 @@ test "derive: a clip's :offset and :length window, content past it not placed" {
 
     const lane = d.laneByName("spark").?;
     try testing.expectEqualSlices(Onset, &.{
-        .{ .tick = 0, .dur = 11_531_520, .key = 38, .vel = 80, .span = span },
-        .{ .tick = 23_063_040, .dur = 11_531_520, .key = 38, .vel = 100, .span = span },
+        .{
+            .tick = 0,
+            .dur = 11_531_520,
+            .key = 38,
+            .vel = 80,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 1, .repeat = 0 } },
+        },
+        .{
+            .tick = 23_063_040,
+            .dur = 11_531_520,
+            .key = 38,
+            .vel = 100,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 0, .repeat = 1 } },
+        },
     }, lane.onsets);
 }
 
@@ -2036,7 +2746,14 @@ test "derive: a clip whose repeats overflow the grid places its window and stops
     // repeats past the window never formed a tick.
     const lane = d.laneByName("flash").?;
     try testing.expectEqualSlices(Onset, &.{
-        .{ .tick = 0, .dur = 11_531_520, .key = 38, .vel = 100, .span = span },
+        .{
+            .tick = 0,
+            .dur = 11_531_520,
+            .key = 38,
+            .vel = 100,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 0, .repeat = 0 } },
+        },
     }, lane.onsets);
 }
 
@@ -2120,6 +2837,279 @@ test "derive: a clip that would place content past the grid ceiling says so" {
     try testing.expectEqual(@as(usize, 2), lane.onsets.len);
     try testing.expectEqual(@as(i64, Grid.MAX_TICK - bar44), lane.onsets[0].tick);
     try testing.expectEqual(@as(i64, Grid.MAX_TICK), lane.onsets[1].tick);
+}
+
+test "derive: the expansion limit counts every item once per repeat" {
+    // The division and not the product: neither operand is bounded alone
+    // (`:repeat` reaches the whole i64), and a lane with nothing to place
+    // is never over.
+    const span: Diag.Span = .{ .start = 0, .end = 1 };
+    var one = [_]value.Note{.{
+        .at = 0,
+        .dur = 1,
+        .key = 60,
+        .vel = 100,
+        .ch = 0,
+        .off_vel = null,
+        .span = span,
+    }};
+    var two = one ++ one;
+    var none = [_]value.Note{};
+    const lane_of = struct {
+        fn of(items: []value.Note) value.Lane {
+            return .{
+                .name = "n",
+                .kind = .notes,
+                .target = "n",
+                .range = null,
+                .binding = null,
+                .notes = items,
+                .keyframes = &.{},
+                .clips = &.{},
+                .query_src = null,
+                .expr_src = null,
+                .span = span,
+            };
+        }
+    }.of;
+    const a = lane_of(&one);
+    const b = lane_of(&two);
+    const c = lane_of(&none);
+
+    try testing.expectEqual(@as(i64, 1 << 20), MAX_PLACED);
+    try testing.expect(!overLimit(MAX_PLACED, &a));
+    try testing.expect(overLimit(MAX_PLACED + 1, &a));
+    try testing.expect(!overLimit(@divTrunc(MAX_PLACED, 2), &b));
+    try testing.expect(overLimit(@divTrunc(MAX_PLACED, 2) + 1, &b));
+    try testing.expect(!overLimit(std.math.maxInt(i64), &c));
+}
+
+test "derive: a clip or a placement past the expansion limit places nothing and says expansion_limit" {
+    // `:repeat` has no maximum, and the grid's ceiling is too far away to
+    // be a bound a host can pay for. Four thousand million plays of an
+    // eight-beat phrase let twenty-four million of them land — so this is
+    // said BEFORE anything is allocated, at the clip and at the placement
+    // alike, and nothing is placed on either lane. The ceiling's own
+    // message is not said beside it: "the ones past it are not placed"
+    // would be half of a lie when none are. A legal placement in the same
+    // document still places.
+    const gpa = testing.allocator;
+    var loaded = try test_support.load(gpa,
+        \\(timeline :length 16b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(phrase :name fill :length 8b
+        \\  (lane :name looped :kind curve
+        \\    (keyframe :at 0b :value 0)
+        \\    (keyframe :at 2b :value 1)))
+        \\(lane :name looped :kind curve :target looped
+        \\  (clip :phrase fill :at 0b :repeat 4000000000))
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events (event :at 0b)))
+        \\(place :phrase jump :at 0b :repeat 4000000000
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1]))
+        \\(place :phrase jump :at 4b :repeat 2
+        \\  (bind :lane launch :target otherPacket :output packet :idle [0 -1 0 -1]))
+    );
+    defer loaded.deinit();
+    try testing.expectEqual(@as(usize, 0), loaded.diags.items().len);
+
+    var d = try derive(gpa, &loaded.doc);
+    defer d.deinit();
+
+    try testing.expectEqual(@as(usize, 2), d.diags.count(.expansion_limit));
+    try testing.expectEqual(@as(usize, 0), d.diags.count(.tick_overflow));
+    try testing.expectEqual(@as(usize, 0), d.laneByName("looped").?.steps.len);
+
+    try testing.expectEqual(@as(usize, 3), d.lanes.len);
+    try testing.expectEqualStrings("jumpPacket", d.lanes[1].target);
+    try testing.expectEqual(@as(usize, 0), d.lanes[1].onsets.len);
+    try testing.expectEqualStrings("otherPacket", d.lanes[2].target);
+    try testing.expectEqualSlices(i64, &.{ 4 * TPQ, 12 * TPQ }, &.{
+        d.lanes[2].onsets[0].tick,
+        d.lanes[2].onsets[1].tick,
+    });
+
+    // Each said at its own form: the `(clip …)` and the first `(place …)`.
+    // The words themselves are pinned on `Diag.Code`'s own test.
+    for (d.diags.items()) |diag| {
+        try testing.expectEqual(Diag.Severity.err, diag.severity);
+        const own = diag.span.start == loaded.doc.lanes[0].clips[0].span.start or
+            diag.span.start == loaded.doc.places[0].span.start;
+        try testing.expect(own);
+    }
+}
+
+test "derive: a placement is one lane per bind, after the declared lanes" {
+    const gpa = testing.allocator;
+    var loaded = try test_support.load(gpa,
+        \\(timeline :length 24b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(lane :name pre :kind curve :target pre
+        \\  (keyframe :at 0b :value 0 :ease hold))
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events
+        \\    (event :at 0b)
+        \\    (event :at 4b))
+        \\  (lane :name return-home :kind curve
+        \\    (keyframe :at 0b :value 0 :ease hold)
+        \\    (keyframe :at 7b :value 1 :ease in-out-cubic)))
+        \\(place :phrase jump :at 4b :repeat 2
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+        \\  (bind :lane return-home :target recall))
+        \\(lane :name post :kind curve :target post
+        \\  (keyframe :at 0b :value 0 :ease hold))
+    );
+    defer loaded.deinit();
+    try testing.expectEqual(@as(usize, 0), loaded.diags.items().len);
+
+    var d = try derive(gpa, &loaded.doc);
+    defer d.deinit();
+
+    // Declared lanes first, index-parallel to Doc.lanes, then the
+    // placement's binds in binding order.
+    try testing.expectEqual(@as(usize, 4), d.lanes.len);
+    try testing.expectEqual(@as(u32, 1), loaded.doc.places[0].lane_offset);
+    const want = [_]struct { name: []const u8, kind: value.LaneKind, target: []const u8 }{
+        .{ .name = "pre", .kind = .curve, .target = "pre" },
+        .{ .name = "post", .kind = .curve, .target = "post" },
+        .{ .name = "jump.launch", .kind = .events, .target = "jumpPacket" },
+        .{ .name = "jump.return-home", .kind = .curve, .target = "recall" },
+    };
+    for (want, 0..) |w, i| {
+        try testing.expectEqualStrings(w.name, d.lanes[i].name);
+        try testing.expectEqual(w.kind, d.lanes[i].kind);
+        try testing.expectEqualStrings(w.target, d.lanes[i].target);
+        try testing.expect(!d.lanes[i].bound);
+    }
+    try testing.expectEqual(@as(u32, 0), d.lanes[2].owner.placed.place);
+    try testing.expectEqual(@as(u32, 0), d.lanes[2].owner.placed.bind);
+    try testing.expectEqual(@as(u32, 1), d.lanes[3].owner.placed.bind);
+    try testing.expectEqual(value.EventOutput.packet, d.lanes[2].output.?);
+    try testing.expect(d.lanes[3].output == null);
+    try testing.expectEqual(@as(u3, 4), d.lanes[2].idle.?.ncomp);
+}
+
+test "derive: a placement's events and keys carry where they came from" {
+    const gpa = testing.allocator;
+    var loaded = try test_support.load(gpa,
+        \\(timeline :length 24b :end hold)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0q :sig [4 4])
+        \\(phrase :name jump :length 8b
+        \\  (lane :name launch :kind events
+        \\    (event :at 0b)
+        \\    (event :at 4b))
+        \\  (lane :name return-home :kind curve
+        \\    (keyframe :at 0b :value 0 :ease hold)
+        \\    (keyframe :at 7b :value 1 :ease in-out-cubic)))
+        \\(place :phrase jump :at 4b :repeat 2
+        \\  (bind :lane launch :target jumpPacket :output packet :idle [0 -1 0 -1])
+        \\  (bind :lane return-home :target recall))
+    );
+    defer loaded.deinit();
+    try testing.expectEqual(@as(usize, 0), loaded.diags.items().len);
+
+    var d = try derive(gpa, &loaded.doc);
+    defer d.deinit();
+
+    // An event is a point: no key, no velocity, no duration.
+    const launch = d.laneByName("jump.launch").?;
+    try testing.expectEqual(@as(usize, 4), launch.onsets.len);
+    for (launch.onsets, 0..) |o, i| {
+        try testing.expectEqual(@as(i64, 4 * TPQ + @as(i64, @intCast(i)) * 4 * TPQ), o.tick);
+        try testing.expectEqual(@as(i64, 0), o.dur);
+        try testing.expectEqual(@as(u7, 0), o.key);
+        try testing.expectEqual(@as(u7, 0), o.vel);
+        const child: u32 = @intCast(i % 2);
+        const repeat: u32 = @intCast(i / 2);
+        try testing.expectEqual(
+            Origin{ .placed = .{ .place = 0, .bind = 0, .child = child, .repeat = repeat } },
+            o.origin,
+        );
+    }
+
+    const recall = d.laneByName("jump.return-home").?;
+    try testing.expectEqual(@as(usize, 4), recall.steps.len);
+    const ticks = [_]i64{ 4, 11, 12, 19 };
+    const children = [_]u32{ 0, 1, 0, 1 };
+    const repeats = [_]u32{ 0, 0, 1, 1 };
+    for (recall.steps, 0..) |s, i| {
+        try testing.expectEqual(ticks[i] * TPQ, s.tick);
+        try testing.expectEqual(children[i], s.origin.placed.child);
+        try testing.expectEqual(repeats[i], s.origin.placed.repeat);
+        try testing.expectEqual(@as(u32, 1), s.origin.placed.bind);
+    }
+    try testing.expectEqualStrings("hold", recall.steps[0].ease_src);
+    try testing.expectEqualStrings("in-out-cubic", recall.steps[1].ease_src);
+    try testing.expectEqual(@as(f32, 1), recall.steps[3].value[0]);
+}
+
+test "derive: a placement's repeats reach past the grid ceiling are bounded and said" {
+    const gpa = testing.allocator;
+    var doc: Doc = .empty(gpa);
+    defer doc.deinit();
+
+    const arena = doc.arena.allocator();
+    const span: Diag.Span = .{ .start = 3, .end = 9 };
+    const tempo = try arena.alloc(tm.TempoPoint, 1);
+    tempo[0] = .{ .tick = 0, .tempo = .{ .us = 500_000 } };
+    const meter = try arena.alloc(tm.MeterPoint, 1);
+    meter[0] = .{ .tick = 0, .n = 4, .d = 4 };
+
+    const events = try arena.alloc(value.Event, 1);
+    events[0] = .{ .at = 0, .span = span };
+    const phrase_lanes = try arena.alloc(value.Lane, 1);
+    phrase_lanes[0] = .{
+        .name = "pulse",
+        .kind = .events,
+        .target = "pulse",
+        .range = null,
+        .binding = null,
+        .notes = &.{},
+        .keyframes = &.{},
+        .clips = &.{},
+        .events = events,
+        .query_src = null,
+        .expr_src = null,
+        .span = span,
+    };
+    const phrases = try arena.alloc(value.Phrase, 1);
+    phrases[0] = .{ .name = "jump", .length = TPQ, .lanes = phrase_lanes, .span = span };
+    const binds = try arena.alloc(value.Bind, 1);
+    binds[0] = .{
+        .lane = "pulse",
+        .target = "packet",
+        .output = .packet,
+        .idle = .{ .value = .{ 0, -1, 0, -1 }, .ncomp = 4 },
+        .span = span,
+    };
+    const places = try arena.alloc(value.Place, 1);
+    places[0] = .{
+        .phrase = "jump",
+        .at = Grid.MAX_TICK - TPQ,
+        .repeat = 3,
+        .binds = binds,
+        .lane_offset = 0,
+        .span = span,
+    };
+    doc.tempo = tempo;
+    doc.meter = meter;
+    doc.phrases = phrases;
+    doc.places = places;
+    doc.length = TPQ;
+
+    var d = try derive(gpa, &doc);
+    defer d.deinit();
+
+    try testing.expectEqual(@as(usize, 1), d.lanes.len);
+    const lane = d.laneByName("jump.pulse").?;
+    try testing.expectEqual(@as(usize, 2), lane.onsets.len);
+    try testing.expectEqual(@as(i64, Grid.MAX_TICK - TPQ), lane.onsets[0].tick);
+    try testing.expectEqual(@as(i64, Grid.MAX_TICK), lane.onsets[1].tick);
+    try testing.expectEqual(@as(usize, 1), d.diags.count(.tick_overflow));
+    try testing.expectEqual(span, d.diags.items()[0].span);
 }
 
 test "derive.echo: a cue name's quotes and backslashes are escaped" {
@@ -2247,9 +3237,30 @@ test "derive: one clip with :repeat, :offset, :length and :transpose at once" {
 
     const lane = d.laneByName("flash").?;
     try testing.expectEqualSlices(Onset, &.{
-        .{ .tick = 553_512_960, .dur = 11_531_520, .key = 36, .vel = 80, .span = span },
-        .{ .tick = 576_576_000, .dur = 11_531_520, .key = 36, .vel = 100, .span = span },
-        .{ .tick = 599_639_040, .dur = 11_531_520, .key = 36, .vel = 80, .span = span },
+        .{
+            .tick = 553_512_960,
+            .dur = 11_531_520,
+            .key = 36,
+            .vel = 80,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 1, .repeat = 0 } },
+        },
+        .{
+            .tick = 576_576_000,
+            .dur = 11_531_520,
+            .key = 36,
+            .vel = 100,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 0, .repeat = 1 } },
+        },
+        .{
+            .tick = 599_639_040,
+            .dur = 11_531_520,
+            .key = 36,
+            .vel = 80,
+            .span = span,
+            .origin = .{ .clip = .{ .clip = 0, .child = 1, .repeat = 1 } },
+        },
     }, lane.onsets);
     // The window's end is the `:length` default's input too: 3bar + 1.5q
     // rounded up to a bar is bar 4.
@@ -2263,6 +3274,230 @@ test "derive: one clip with :repeat, :offset, :length and :transpose at once" {
 /// sees no leak, and past the last one the derivation is whole. Bounded
 /// by the number of allocations the call makes, which the loop discovers
 /// and hands back.
+/// The text a span names.
+fn textOf(source: []const u8, span: Diag.Span) []const u8 {
+    return source[span.start..span.end];
+}
+
+/// What one content slot is expected to say. `at` is in beats.
+const Want = struct {
+    kind: ContentSlot.Kind,
+    lane: usize,
+    index: usize,
+    at: f64,
+    form: []const u8,
+    target: []const u8,
+    offset: []const u8,
+    landmark: []const u8,
+};
+
+/// A content slot says what `want` says, every field and every span.
+fn expectSlot(source: []const u8, got: ContentSlot, want: Want) !void {
+    try testing.expectEqual(want.kind, got.kind);
+    try testing.expectEqual(want.lane, got.owner.lane);
+    try testing.expectEqual(want.index, got.index);
+    try testing.expectEqual(try Pos.tickFromQuarters(want.at), got.tick);
+    try testing.expectEqualStrings(want.form, textOf(source, got.rel.span));
+    try testing.expectEqualStrings(want.target, textOf(source, got.rel.target_span));
+    try testing.expectEqualStrings(want.offset, textOf(source, got.rel.offset_span));
+    try testing.expect(std.mem.startsWith(u8, textOf(source, got.landmark), want.landmark));
+    const own = switch (want.kind) {
+        .note => "(note",
+        .keyframe => "(keyframe",
+        .clip => "(clip",
+        .place => "(place",
+        .origin_from, .origin_until => "(since",
+    };
+    try testing.expect(std.mem.startsWith(u8, textOf(source, got.span), own));
+}
+
+test "derive.relations: every landmark's edges, and every content slot a relation placed" {
+    // The resolver ran once, in the document layer; this publishes what
+    // it settled from the finished value, and recomputes nothing. A host
+    // that asks "what moves if I move the chorus" reads this and never a
+    // tree.
+    const gpa = testing.allocator;
+    const source: [:0]const u8 =
+        \\(timeline :length 16bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(section :name close :at 16b :dur 8b)
+        \\(section :name chorus :at 24b :until 52b)
+        \\(section :name tail :at 40b :until (end chorus))
+        \\(section :name top :at (start chorus) :dur 1b)
+        \\(cue :id accent :name "Drum accent" :at 24b)
+        \\(cue :name "plain" :at (end close -1b))
+        \\(lane :name glow :kind curve
+        \\  (keyframe :at (end close -1b) :value 0.0)
+        \\  (keyframe :at (at-cue accent 0.25b) :value 0.5))
+        \\(lane :name kick :kind notes
+        \\  (note :at (at-cue accent) :dur 1q :key 60)
+        \\  (clip :at (end chorus -4b) :phrase fill))
+        \\(phrase :name fill :length 1bar
+        \\  (lane :name kick
+        \\    (note :at 0q :dur 1q :key 62)))
+    ;
+    var res = try test_support.load(gpa, source);
+    defer res.deinit();
+    var d = try derive(gpa, &res.doc);
+    defer d.deinit();
+    try testing.expectEqual(@as(usize, 0), d.diags.items().len);
+    const r = &d.relations;
+
+    // The sections, in document order: every tick is the one `sections`
+    // carries, and every declaration span is the `(section …)` form.
+    try testing.expectEqual(d.sections.len, r.sections.len);
+    for (r.sections, d.sections) |landmark, sec| {
+        try testing.expectEqualStrings(sec.name, landmark.name);
+        try testing.expectEqual(sec.at, landmark.start.tick);
+        try testing.expectEqual(sec.at + sec.dur, landmark.end.tick);
+        const declared = try std.fmt.allocPrint(gpa, "(section :name {s} ", .{sec.name});
+        defer gpa.free(declared);
+        try testing.expect(std.mem.startsWith(u8, textOf(source, landmark.span), declared));
+    }
+
+    // What produced each edge. A `:dur` section: two plain ticks. A
+    // literal `:until`: the spelling the author chose. A relation: the
+    // relation, with the form's own span.
+    const close = r.section("close").?;
+    try testing.expect(close.start.rel == null and close.start.until == null);
+    try testing.expect(close.end.rel == null and close.end.until == null);
+    const chorus = r.section("chorus").?;
+    try testing.expectEqual(@as(f64, 52), chorus.end.until.?.value);
+    try testing.expectEqual(Pos.Unit.b, chorus.end.until.?.unit);
+    const top = r.section("top").?;
+    try testing.expectEqual(rel.Edge.start, top.start.rel.?.edge);
+    try testing.expectEqualStrings("chorus", top.start.rel.?.target);
+    try testing.expectEqualStrings("(start chorus)", textOf(source, top.start.rel.?.span));
+    try testing.expect(chorus.start.until == null);
+    const tail = r.section("tail").?;
+    try testing.expectEqualStrings("(end chorus)", textOf(source, tail.end.rel.?.span));
+    try testing.expect(r.section("nowhere") == null);
+
+    // The cues: the `:id` a relation lands on, the declaration, and the
+    // edge — a literal for the first, a relation for the second.
+    try testing.expectEqual(@as(usize, 2), r.cues.len);
+    try testing.expectEqualStrings("accent", r.cue("accent").?.id.?);
+    try testing.expectEqual(d.cues[0].at, r.cues[0].at.tick);
+    try testing.expectEqualStrings(
+        "(cue :id accent :name \"Drum accent\" :at 24b)",
+        textOf(source, r.cues[0].span),
+    );
+    try testing.expect(r.cues[0].at.rel == null);
+    try testing.expect(r.cues[1].id == null);
+    try testing.expectEqualStrings("(end close -1b)", textOf(source, r.cues[1].at.rel.?.span));
+    try testing.expect(r.cue("plain") == null);
+
+    // One record per content slot written as a relation, in document
+    // order — and none for the phrase's note, which is a literal. Each
+    // names the form, the landmark's token, the offset token and the form
+    // that declared the landmark.
+    try testing.expectEqual(@as(usize, 4), r.content.len);
+    const p = r.content;
+    try expectSlot(source, p[0], .{
+        .kind = .keyframe, .lane = 0, .index = 0, .at = 23,
+        .form = "(end close -1b)",  .target = "close",  .offset = "-1b",
+        .landmark = "(section :name close",
+    });
+    try expectSlot(source, p[1], .{
+        .kind = .keyframe, .lane = 0, .index = 1, .at = 24.25,
+        .form = "(at-cue accent 0.25b)", .target = "accent", .offset = "0.25b",
+        .landmark = "(cue :id accent",
+    });
+    try expectSlot(source, p[2], .{
+        .kind = .note, .lane = 1, .index = 0, .at = 24,
+        .form = "(at-cue accent)", .target = "accent", .offset = "",
+        .landmark = "(cue :id accent",
+    });
+    try expectSlot(source, p[3], .{
+        .kind = .clip, .lane = 1, .index = 0, .at = 48,
+        .form = "(end chorus -4b)", .target = "chorus", .offset = "-4b",
+        .landmark = "(section :name chorus",
+    });
+
+    // A relation on a phrase's lane is never LOADED (`relation_invalid`),
+    // but a value built by hand may carry one: it is published with the
+    // phrase and the lane inside it named.
+    res.doc.phrases[0].lanes[0].notes[0].at_rel = top.start.rel;
+    var by_hand = try derive(gpa, &res.doc);
+    defer by_hand.deinit();
+    try testing.expectEqual(@as(usize, 5), by_hand.relations.content.len);
+    const nested = by_hand.relations.content[4];
+    const nested_owner = ContentSlot.Owner{ .phrase = .{ .phrase = 0, .lane = 0 } };
+    try testing.expectEqual(nested_owner, nested.owner);
+    // …naming the section that relation names, not the one it was copied from.
+    try testing.expectEqual(chorus.span, nested.landmark);
+}
+
+test "derive.relations: a placement's :at and a formula lane's origins complete the table" {
+    // Two relation kinds reached no record before: a PLACEMENT's `:at`
+    // (the Tide placement sits on `(start chorus -1b)`) and a formula
+    // lane's origins. Both are appended after the content the table lists
+    // today, in document order, so a host resolves them like a keyframe.
+    const gpa = testing.allocator;
+    const source: [:0]const u8 =
+        \\(timeline :length 16bar)
+        \\(tempo-point :at 0q :qpm 120)
+        \\(meter-point :at 0bar :sig [4 4])
+        \\(cue :id accent :name "Drum accent" :at 8b)
+        \\(section :name close :at 16b :until 32b)
+        \\(lane :name call-time :kind formula :target callAge :expr (since (at-cue accent)))
+        \\(lane :name push :kind formula :target pushAmt
+        \\  :expr (progress (start close) (end close) :outside extend))
+        \\(phrase :name jump :length 1bar
+        \\  (lane :name launch :kind notes
+        \\    (note :at 0q :dur 1q :key 60 :vel 100)))
+        \\(place :phrase jump :at (start close -1b) :repeat 2
+        \\  (bind :lane launch :target jumpPacket))
+    ;
+    var res = try test_support.load(gpa, source);
+    defer res.deinit();
+    var d = try derive(gpa, &res.doc);
+    defer d.deinit();
+    try testing.expectEqual(@as(usize, 0), d.diags.items().len);
+
+    // No section edge, cue or lane item above is a relation, so the
+    // whole table is the four new slots: the placement, then each
+    // formula lane's origins in lane order.
+    const c = d.relations.content;
+    try testing.expectEqual(@as(usize, 4), c.len);
+
+    try testing.expectEqual(ContentSlot.Kind.place, c[0].kind);
+    try testing.expectEqual(ContentSlot.Owner{ .place = 0 }, c[0].owner);
+    try testing.expectEqual(@as(usize, 0), c[0].index);
+    try testing.expectEqual(res.doc.places[0].span, c[0].span);
+    try testing.expectEqualStrings("(start close -1b)", textOf(source, c[0].rel.span));
+    try testing.expectEqual(try Pos.tickFromQuarters(15), c[0].tick);
+    try testing.expectEqual(res.doc.sections[0].span, c[0].landmark);
+
+    try testing.expectEqual(ContentSlot.Kind.origin_from, c[1].kind);
+    try testing.expectEqual(ContentSlot.Owner{ .lane = 0 }, c[1].owner);
+    try testing.expectEqual(@as(usize, 0), c[1].index);
+    try testing.expectEqualStrings("(since (at-cue accent))", textOf(source, c[1].span));
+    try testing.expectEqualStrings("(at-cue accent)", textOf(source, c[1].rel.span));
+    try testing.expectEqualStrings("accent", textOf(source, c[1].rel.target_span));
+    try testing.expectEqual(try Pos.tickFromQuarters(8), c[1].tick);
+    try testing.expectEqual(res.doc.cues[0].span, c[1].landmark);
+
+    try testing.expectEqual(ContentSlot.Kind.origin_from, c[2].kind);
+    try testing.expectEqual(ContentSlot.Owner{ .lane = 1 }, c[2].owner);
+    try testing.expectEqual(@as(usize, 0), c[2].index);
+    try testing.expectEqualStrings(
+        "(progress (start close) (end close) :outside extend)",
+        textOf(source, c[2].span),
+    );
+    try testing.expectEqualStrings("(start close)", textOf(source, c[2].rel.span));
+    try testing.expectEqual(try Pos.tickFromQuarters(16), c[2].tick);
+    try testing.expectEqual(res.doc.sections[0].span, c[2].landmark);
+
+    try testing.expectEqual(ContentSlot.Kind.origin_until, c[3].kind);
+    try testing.expectEqual(ContentSlot.Owner{ .lane = 1 }, c[3].owner);
+    try testing.expectEqual(@as(usize, 0), c[3].index);
+    try testing.expectEqualStrings("(end close)", textOf(source, c[3].rel.span));
+    try testing.expectEqual(try Pos.tickFromQuarters(32), c[3].tick);
+    try testing.expectEqual(res.doc.sections[0].span, c[3].landmark);
+}
+
 fn expectDeriveOomClean(doc: *const Doc) !usize {
     var fail_index: usize = 0;
     while (true) : (fail_index += 1) {
@@ -2302,6 +3537,29 @@ const sweep_native =
     \\(lane :name glow :kind curve :target glow
     \\  (keyframe :at 0q :value 0.2 :ease hold)
     \\  (keyframe :at 1bar :value 0.9 :ease in-cubic))
+;
+
+/// A document of relations: landmark edges written against other
+/// landmarks, a `:until` in each spelling, a cue's `:id`, and a note, a
+/// keyframe and a clip each placed by a relation — what `relationTable`
+/// copies into the derivation's arena.
+const sweep_relations =
+    \\(timeline)
+    \\(tempo-point :at 0q :qpm 120)
+    \\(meter-point :at 0bar :sig [4 4])
+    \\(section :name intro :at 0bar :dur 2bar)
+    \\(section :name drop :at (end intro) :until 6bar)
+    \\(section :name tail :at (start drop 1bar) :until (end drop))
+    \\(cue :id hit :name "hit" :at (end intro 1b))
+    \\(phrase :name fill :length 1bar
+    \\  (lane :name flash
+    \\    (note :at 0q :dur 0.25q :key 38 :vel 100)))
+    \\(lane :name flash :kind notes :target flash
+    \\  (note :at (at-cue hit) :dur 0.5q :key 36 :vel 110)
+    \\  (clip :at (start drop) :phrase fill :repeat 2))
+    \\(lane :name glow :kind curve :target glow
+    \\  (keyframe :at (end drop -1b) :value 0.2 :ease hold)
+    \\  (keyframe :at (start tail) :value 0.9 :ease in-cubic))
 ;
 
 /// An inline `.mid` that conducts, with a notes lane and a curve lane
@@ -2369,6 +3627,19 @@ test "derive: every allocation failure is OutOfMemory, cleanly, with nothing lea
         }
         // A sweep that fails nothing proves nothing: the derivation's
         // arena and its map's are each asked for memory, at the least.
+        try testing.expect(try expectDeriveOomClean(&res.doc) >= 2);
+    }
+
+    // Relations: every landmark's edges and every content slot a relation
+    // placed are copied into the derivation's arena — a name and a target
+    // each — and one on a phrase's lane, which only a value built by hand
+    // holds, walks the nested owner.
+    {
+        var res = try test_support.load(gpa, sweep_relations);
+        defer res.deinit();
+        res.doc.phrases[0].lanes[0].notes[0].at_rel = res.doc.sections[1].at_rel;
+        var derived = try derive(gpa, &res.doc);
+        derived.deinit();
         try testing.expect(try expectDeriveOomClean(&res.doc) >= 2);
     }
 

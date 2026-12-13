@@ -147,8 +147,9 @@ pub const Ease = struct {
     ease: []const u8,
 };
 
-/// `:dur` for a note or a section, `:length` and `:repeat` for a clip —
-/// the three ways a thing on the timeline says how long it lasts.
+/// `:dur` for a note or a section, `:length` and `:repeat` for a clip,
+/// `:repeat` for a placement — the ways a thing on the timeline says how
+/// long it lasts.
 pub const Resize = struct {
     sel: Select,
     dur: ?i64 = null,
@@ -175,6 +176,18 @@ pub const Duplicate = struct {
     sel: Select,
     delta: ?i64 = null,
     to: ?i64 = null,
+};
+
+/// `retarget`: re-point the relations a selection reaches at another
+/// landmark, keeping every offset as written.
+pub const Retarget = struct {
+    sel: Select,
+    /// The landmark's NAME: a section's `:name` for a `(start …)` or an
+    /// `(end …)`, a cue's `:id` for an `(at-cue …)`. The relation keeps
+    /// its own edge, so this is the one thing about it that changes.
+    to: []const u8,
+    /// Only relations of this edge. Null is every edge.
+    edge: ?doc.Edge = null,
 };
 
 pub const Quantize = struct {
@@ -232,13 +245,31 @@ pub const InsertTempo = struct {
 pub const InsertMeter = struct { point: doc.MeterPoint };
 
 /// What a name belongs to. Each one has its own cross-refs, and renaming
-/// follows them.
-pub const Renamed = enum { lane, section, phrase, target, anchor };
+/// follows them. A cue's name is its `:id` — the landmark an `(at-cue …)`
+/// lands on — and never its display `:name`, which is prose and may repeat.
+pub const Renamed = enum { lane, section, phrase, target, anchor, cue };
 
 pub const Rename = struct {
     what: Renamed,
     from: []const u8,
     to: []const u8,
+};
+
+/// `reorder`: move a declaration to another place among the document's
+/// roots — in this slice a `(section …)`, by `:name`. Exactly one of
+/// `after` / `before` names the section whose root the moved one comes to
+/// sit directly after or before. Nothing about the document's resolution
+/// depends on it (a forward reference is legal); the declaration order is
+/// what the author reads and what the exporter prints.
+///
+/// The root moves as its VALUE, which carries no comments, and the run of
+/// text that leads it goes with the removal: a comment inside it or on the
+/// lines above it is lost, and the plan says so rather than hiding it.
+pub const Reorder = struct {
+    what: enum { section },
+    name: []const u8,
+    after: ?[]const u8 = null,
+    before: ?[]const u8 = null,
 };
 
 pub const Bind = struct {
@@ -266,6 +297,7 @@ pub const Op = union(enum) {
     split: Split,
     merge: Merge,
     duplicate: Duplicate,
+    retarget: Retarget,
     quantize: Quantize,
     nudge: Nudge,
     transpose: Transpose,
@@ -273,6 +305,7 @@ pub const Op = union(enum) {
     insert_tempo: InsertTempo,
     insert_meter: InsertMeter,
     rename: Rename,
+    reorder: Reorder,
     bind: Bind,
     unbind: Unbind,
     materialize: Materialize,
@@ -326,9 +359,11 @@ pub const Op = union(enum) {
             .ease,
             .velocity,
             .merge,
+            .retarget,
             .quantize,
             .transpose,
             .rename,
+            .reorder,
             .bind,
             .unbind,
             .materialize,
@@ -479,6 +514,7 @@ const Reader = struct {
         .{ .name = "split", .read = &split },
         .{ .name = "merge", .read = &merge },
         .{ .name = "duplicate", .read = &duplicate },
+        .{ .name = "retarget", .read = &retarget },
         .{ .name = "quantize", .read = &quantize },
         .{ .name = "nudge", .read = &nudge },
         .{ .name = "transpose", .read = &transpose },
@@ -486,6 +522,7 @@ const Reader = struct {
         .{ .name = "insert-tempo", .read = &insertTempo },
         .{ .name = "insert-meter", .read = &insertMeter },
         .{ .name = "rename", .read = &rename },
+        .{ .name = "reorder", .read = &reorder },
         .{ .name = "bind", .read = &bind },
         .{ .name = "unbind", .read = &unbind },
         .{ .name = "materialize", .read = &materialize },
@@ -607,6 +644,22 @@ const Reader = struct {
         return .{ .duplicate = .{ .sel = sel, .delta = delta, .to = to } };
     }
 
+    fn retarget(self: *Reader, o: std.json.ObjectMap) Error!?Op {
+        const sel = try self.select(o.get("sel"));
+        const to = try self.str(o.get("to") orelse .null) orelse {
+            try self.fail("retarget wants a \"to\": the landmark's name", .{});
+            return null;
+        };
+        // The edge is spelled as a relation's head is — `start`, `end`,
+        // `at-cue` (`Edge.ofHead`) — so the two vocabularies agree.
+        const edge = try self.str(o.get("edge") orelse .null);
+        const which = if (edge) |text| doc.Edge.ofHead(text) orelse {
+            try self.fail("retarget's \"edge\" is start, end or at-cue", .{});
+            return null;
+        } else null;
+        return .{ .retarget = .{ .sel = sel, .to = to, .edge = which } };
+    }
+
     fn quantize(self: *Reader, o: std.json.ObjectMap) Error!?Op {
         return .{ .quantize = .{
             .sel = try self.select(o.get("sel")),
@@ -698,7 +751,7 @@ const Reader = struct {
         const what = try self.str(o.get("what") orelse .null) orelse "";
         const which = std.meta.stringToEnum(Renamed, what) orelse {
             try self.fail(
-                "rename wants a \"what\": lane, section, phrase, target or anchor",
+                "rename wants a \"what\": lane, section, cue, phrase, target or anchor",
                 .{},
             );
             return null;
@@ -713,6 +766,33 @@ const Reader = struct {
                 try self.fail("rename wants a \"from\" and a \"to\"", .{});
                 return null;
             },
+        } };
+    }
+
+    fn reorder(self: *Reader, o: std.json.ObjectMap) Error!?Op {
+        const what = try self.str(o.get("what") orelse .null) orelse "";
+        if (!eql(what, "section")) {
+            try self.fail("reorder's \"what\" is section", .{});
+            return null;
+        }
+        const name = try self.str(o.get("name") orelse .null) orelse {
+            try self.fail("reorder wants a \"name\": the section to move", .{});
+            return null;
+        };
+        const after = try self.str(o.get("after") orelse .null);
+        const before = try self.str(o.get("before") orelse .null);
+        if ((after == null) == (before == null)) {
+            try self.fail(
+                "reorder wants exactly one of \"after\" and \"before\", naming another section",
+                .{},
+            );
+            return null;
+        }
+        return .{ .reorder = .{
+            .what = .section,
+            .name = name,
+            .after = after,
+            .before = before,
         } };
     }
 
@@ -994,6 +1074,7 @@ const Reader = struct {
                         .clip => set.clip = true,
                         .section => set.section = true,
                         .cue => set.cue = true,
+                        .place => set.place = true,
                     };
                 }
             }
@@ -1240,8 +1321,30 @@ test "Op.fromJson: a selection, and the three ops that only carry one" {
     defer q.deinit();
     try testing.expect(q.op.?.merge.sel.lanes == null);
     // An omitted `kinds` is every kind, which is what a rubber band over
-    // a document means.
+    // a document means — the `(place …)` roots included.
     try testing.expect(q.op.?.merge.sel.kinds.cue);
+    try testing.expect(q.op.?.merge.sel.kinds.place);
+
+    // A placement is spelled `"place"`, and spelled alone it is the only
+    // kind taken; a name that is no kind is skipped without a complaint,
+    // and a list of nothing but those is "every" — an unknown kind narrows
+    // nothing, as it always has.
+    var p2 = try parsed(
+        \\{"op":"resize","sel":{"kinds":["place"]},"repeat":2}
+    );
+    defer p2.deinit();
+    try testing.expectEqual(Kinds{ .place = true }, p2.op.?.resize.sel.kinds);
+    var p3 = try parsed(
+        \\{"op":"resize","sel":{"kinds":["planet","cue"]},"repeat":2}
+    );
+    defer p3.deinit();
+    try testing.expectEqual(Kinds{ .cue = true }, p3.op.?.resize.sel.kinds);
+    var p4 = try parsed(
+        \\{"op":"remove","sel":{"kinds":["planet"]}}
+    );
+    defer p4.deinit();
+    try testing.expect(p4.op.?.remove.sel.kinds.any());
+    try testing.expect(p4.op.?.remove.sel.kinds.place);
 }
 
 test "Op.fromJson: the payload of every operation the CLI can spell" {
@@ -1316,6 +1419,30 @@ test "Op.fromJson: the payload of every operation the CLI can spell" {
         );
         defer p.deinit();
         try testing.expectEqual(@as(i64, 184504320), p.op.?.duplicate.to.?);
+    }
+    {
+        // `retarget` names a landmark by NAME and may narrow itself to one
+        // edge, spelled as a relation's head is; omitted, it is every edge.
+        var p = try parsed(
+            \\{"op":"retarget","sel":{"lanes":["zoom"]},"to":"wide","edge":"end"}
+        );
+        defer p.deinit();
+        try testing.expectEqualStrings("zoom", p.op.?.retarget.sel.lanes.?[0]);
+        try testing.expectEqualStrings("wide", p.op.?.retarget.to);
+        try testing.expectEqual(doc.Edge.end, p.op.?.retarget.edge.?);
+
+        var q = try parsed(
+            \\{"op":"retarget","sel":{"kinds":["section"],"range":[0,46126080]},"to":"chorus"}
+        );
+        defer q.deinit();
+        try testing.expect(q.op.?.retarget.edge == null);
+        try testing.expect(q.op.?.retarget.sel.kinds.section and !q.op.?.retarget.sel.kinds.cue);
+
+        var r = try parsed(
+            \\{"op":"retarget","sel":{"lanes":["hit-time"]},"to":"call","edge":"at-cue"}
+        );
+        defer r.deinit();
+        try testing.expectEqual(doc.Edge.at_cue, r.op.?.retarget.edge.?);
     }
     {
         var p = try parsed(
@@ -1394,6 +1521,32 @@ test "Op.fromJson: the payload of every operation the CLI can spell" {
         defer p.deinit();
         try testing.expectEqual(Renamed.phrase, p.op.?.rename.what);
         try testing.expectEqualStrings("roll", p.op.?.rename.to);
+    }
+    {
+        // A cue is renamed by its `:id`, the landmark an `(at-cue …)` names.
+        var p = try parsed(
+            \\{"op":"rename","what":"cue","from":"accent","to":"downbeat"}
+        );
+        defer p.deinit();
+        try testing.expectEqual(Renamed.cue, p.op.?.rename.what);
+        try testing.expectEqualStrings("accent", p.op.?.rename.from);
+    }
+    {
+        var p = try parsed(
+            \\{"op":"reorder","what":"section","name":"close","after":"chorus"}
+        );
+        defer p.deinit();
+        try testing.expectEqualStrings("close", p.op.?.reorder.name);
+        try testing.expectEqualStrings("chorus", p.op.?.reorder.after.?);
+        try testing.expect(p.op.?.reorder.before == null);
+    }
+    {
+        var p = try parsed(
+            \\{"op":"reorder","what":"section","name":"wide","before":"close"}
+        );
+        defer p.deinit();
+        try testing.expect(p.op.?.reorder.after == null);
+        try testing.expectEqualStrings("close", p.op.?.reorder.before.?);
     }
     {
         var p = try parsed(
@@ -1503,6 +1656,20 @@ test "Op.fromJson: what is not an operation is a diagnostic, never an error" {
         \\{"op":"insert-tempo","at":0}
         ,
         \\{"op":"rename","what":"colour","from":"a","to":"b"}
+        ,
+        \\{"op":"retarget","sel":{}}
+        ,
+        \\{"op":"retarget","sel":{},"to":"wide","edge":"middle"}
+        ,
+        // A reorder names ONE other section: neither side, both sides, a
+        // kind this build does not move, and no section to move.
+        \\{"op":"reorder","what":"section","name":"close"}
+        ,
+        \\{"op":"reorder","what":"section","name":"close","after":"wide","before":"chorus"}
+        ,
+        \\{"op":"reorder","what":"lane","name":"close","after":"wide"}
+        ,
+        \\{"op":"reorder","what":"section","after":"wide"}
         ,
     };
     for (bad) |text| {

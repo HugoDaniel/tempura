@@ -1,0 +1,29 @@
+; Positions written against landmarks, MOVED. A retime on a form whose
+; `:at` is a relation edits the relation's offset: the landmark stays
+; named, an offset that was written keeps the unit it was written in, and
+; one that was omitted is gained only when the move needs it. The same
+; document is `tied` in `src/edit/test_support.zig`.
+(timeline :title "tied" :length 8bar)
+(tempo-point :at 0q :qpm 120)
+(meter-point :at 0bar :sig [4 4])
+
+(section :name verse :at 0b :dur 4b)
+(section :name lift :at 4b :until 8b)
+(section :name tag :at 6b :until (end lift -1b))
+
+(cue :id hit :name "Hit" :at (start lift 1b))
+
+(lane :name glow :kind curve
+  ; the settle
+  (keyframe :at 0b :value 0 :ease hold)
+  ; the lift
+  (keyframe :at (start lift) :value 1)
+  (keyframe :at (at-cue hit 8t) :value 3)
+  (keyframe :at (end lift -0.5q) :value 2))
+
+(phrase :name riff :length 1bar
+  (lane :name lead :kind notes
+    (note :at 0b :dur 1b :key 60)))
+
+(place :phrase riff :at (start lift) :repeat 2
+  (bind :lane lead :target riffNotes))

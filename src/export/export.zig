@@ -17,6 +17,10 @@ pub const simplify = @import("simplify.zig");
 /// budgeted curve keys.
 pub const lanes = @import("lanes.zig");
 
+/// A formula lane's origins lowered to pacer expressions: `(since …)`
+/// becomes `(- beat N)` and `(progress …)` a normalized window.
+pub const origins = @import("origins.zig");
+
 /// `exportScore` — the one door from tempura to pacer.
 pub const score = @import("score.zig");
 
@@ -48,6 +52,15 @@ pub const exportScore = score.exportScore;
 pub const mapJson = score.mapJson;
 /// The map's entries array alone, for a wrapper with facts of its own.
 pub const mapEntriesJson = score.mapEntriesJson;
+/// The companion's types, re-exported so a host needs one import.
+pub const Origins = score.Origins;
+pub const Write = score.Write;
+pub const Contribution = score.Contribution;
+pub const Role = score.Role;
+pub const Landmark = score.Landmark;
+pub const OriginRecord = score.OriginRecord;
+/// The companion as JSON. See `score.originsJson`.
+pub const originsJson = score.originsJson;
 pub const renderSmf = render_smf.renderSmf;
 pub const renderIt = render_it.renderIt;
 
@@ -59,6 +72,7 @@ test {
     _ = pos;
     _ = simplify;
     _ = lanes;
+    _ = origins;
     _ = score;
     _ = tempo;
     _ = quantize;
