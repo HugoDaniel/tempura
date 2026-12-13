@@ -247,9 +247,9 @@ tempura form, covered both ways by test — and is self-describing rather than
 listed anywhere, so it needs no build import and no project entry.
 
 **`schema/pacer.sjon` is a VERBATIM copy** of `../pacer/schema/pacer.sjon` — pacer
-0.2.0, commit `63cd0ed`, copied 2026-09-20. Nothing in it may be edited, not even
-its header: `tools/pacer_schema_drift.sh` (folded into `tools/zt verify`) diffs it
-whole against the sibling checkout when one exists, and passes with a note when it
+0.3.0, public release commit `782bbfe`, copied 2026-12-13. Nothing in it may be edited,
+not even its header: `tools/pacer_schema_drift.sh` (folded into `tools/zt verify`) diffs
+it whole against the sibling checkout when one exists, and passes with a note when it
 does not. To update it, re-copy the file and review the diff.
 
 ## Zig mastery (plan 12)

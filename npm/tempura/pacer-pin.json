@@ -1,9 +1,9 @@
 {
   "name": "@mr_hugo/pacer",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "source": "https://github.com/HugoDaniel/pacer.git",
-  "commit": "0c4433c51d8c57d5193da0a8c002ed7636531f13",
-  "wasmSha256": "5a6d5316241f6c210970a652a1c030dfbc983f28855c2f9cafe773c365eb097a",
-  "recorded": "2026-10-25",
-  "note": "Dev-only landing-proof driver, pinned to pacer's published 0.1.0 cut. `npm run build:pacer-wasm` rebuilds from this source and refuses any other artifact. Not a runtime dependency and not published with tempura."
+  "commit": "782bbfe19360c92aca494a7c60bd100757a20b47",
+  "wasmSha256": "5f6449aae818b84897eea478d6ded3acb6f1fe6197d314872500a29e862158a9",
+  "recorded": "2026-12-13",
+  "note": "Dev-only landing-proof driver, pinned to pacer's published 0.3.0 cut — the release that adds the scalar trigger :output age. The hash is the pacer.wasm inside the published archive (npm shasum1 b92ea7783d4a56d43c6c1402385f61cb5b758dc5). `npm run build:pacer-wasm` rebuilds from this source and refuses any other artifact, and `test/landing.test.js` refuses a driver whose hash is not this one. Not a runtime dependency and not published with tempura."
 }

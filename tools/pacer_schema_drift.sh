@@ -2,10 +2,11 @@
 # Drift gate for `schema/pacer.sjon`.
 #
 # That file is a BYTE-FOR-BYTE copy of the sibling repo's score manifest
-# (pacer 0.2.0, commit 63cd0ed, copied 2026-09-20) — tempura emits pacer
-# score text and validates what it emits against pacer's own vocabulary,
-# so a second spelling of it would drift within a week. Nothing in the
-# copy may be edited, not even its header: this script diffs it WHOLE.
+# (pacer 0.3.0, public release commit 782bbfe, copied 2026-12-13) —
+# tempura emits pacer score text and validates what it emits against
+# pacer's own vocabulary, so a second spelling of it would drift within a
+# week. Nothing in the copy may be edited, not even its header: this
+# script diffs it WHOLE.
 #
 # `../pacer` is a sibling checkout, not a dependency. When it is absent
 # (a fresh clone, CI without the sibling) the copy is TRUSTED and the
@@ -27,7 +28,7 @@ if [ ! -f "$COPY" ]; then
 fi
 
 if [ ! -f "$SIBLING" ]; then
-    echo "pacer-schema: no sibling checkout at $SIBLING — copy trusted (pacer 0.2.0, 63cd0ed, copied 2026-09-20)"
+    echo "pacer-schema: no sibling checkout at $SIBLING — copy trusted (pacer 0.3.0, 782bbfe, copied 2026-12-13)"
     exit 0
 fi
 

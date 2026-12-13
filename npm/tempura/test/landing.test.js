@@ -21,8 +21,16 @@
 //
 // The fixtures come from `zig build landing` (`tools/gen_landing.zig`)
 // and are regenerated, never hand-edited.
+//
+// The proof is only a proof against the driver it names. `pacer-pin.json`
+// records the published cut it is pinned to — today pacer 0.3.0 — and the
+// driver's SHA-256 is checked against it before any position is: a
+// checkout whose pacer has moved on says nothing about the score tempura
+// ships. To accept a deliberate pacer change, review it and update the
+// pin in the same change.
 
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
@@ -30,7 +38,7 @@ import { Pacer } from 'pacer';
 
 const require = createRequire(import.meta.url);
 
-/** `pacer.wasm` as the pacer package exports it (`./pacer.wasm`). */
+/** `pacer/pacer.wasm` as the package exports it. */
 const wasmPath = require.resolve('pacer/pacer.wasm');
 if (!existsSync(wasmPath)) {
   throw new Error(
@@ -38,7 +46,17 @@ if (!existsSync(wasmPath)) {
       "and copy it per pacer's `build:wasm-copy` (or `npm run pretest` here).",
   );
 }
-const wasmModule = new WebAssembly.Module(readFileSync(wasmPath));
+const wasmBytes = readFileSync(wasmPath);
+const pin = JSON.parse(readFileSync(new URL('../pacer-pin.json', import.meta.url), 'utf8'));
+const driverSha256 = createHash('sha256').update(wasmBytes).digest('hex');
+if (driverSha256 !== pin.wasmSha256) {
+  throw new Error(
+    `pacer.wasm is ${driverSha256}, and pacer-pin.json pins ${pin.name}@${pin.version} ` +
+      `at ${pin.wasmSha256} — the landing proof is a proof against the pinned driver ` +
+      'alone; review the change, then update the pin in the same change',
+  );
+}
+const wasmModule = new WebAssembly.Module(wasmBytes);
 
 const landing = JSON.parse(
   readFileSync(new URL('./fixtures/landing.json', import.meta.url), 'utf8'),

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Compatibility
+
+- **Pacer 0.3.0.** `schema/pacer.sjon` is re-copied verbatim from the public
+  release commit `782bbfe`. Against 0.2.0 the manifest gains one key: a
+  `(trigger …)` may name `:output packet`, the default and what every trigger
+  wrote before, or `:output age`. Nothing tempura exports changes with this
+  alone; existing packet exports are byte for byte what they were.
+- `npm/tempura/pacer-pin.json` names `@mr_hugo/pacer` 0.3.0, whose `pacer.wasm`
+  is `5f6449aa…`. Pacer stays a development-only dependency. The landing proof
+  (`npm/tempura/test/landing.test.js`) now refuses a driver whose SHA-256 is not
+  the pinned one, so the gate says which driver proved the positions.
+- The provenance in `tools/pacer_schema_drift.sh`, `CLAUDE.md` and
+  `THIRD_PARTY_NOTICES.md` follows the copy (copied 2026-12-13).
+
 ## 0.1.0 — 2026-10-25
 
 tempura is the family's timeline core: one SJON document, `(timeline …)`, is the

@@ -196,13 +196,13 @@ run explicitly and verifies a sha256 pin per file; the pins live in
 
 ## pacer — CC0-1.0
 
-Upstream: `~/Dev/pacer`, 0.2.0 at `63cd0ed`. CC0 waives every condition, so nothing
-here is required; the provenance is recorded because a copy whose origin is unnamed
-is a copy nobody can update.
+Upstream: `~/Dev/pacer`, 0.3.0 at `782bbfe`, the public release commit. CC0 waives
+every condition, so nothing here is required; the provenance is recorded because a copy
+whose origin is unnamed is a copy nobody can update.
 
 | What | Where |
 | --- | --- |
-| `schema/pacer.sjon`, the score manifest, copied verbatim on 2026-09-20 | drift-gated by `tools/pacer_schema_drift.sh` against the sibling checkout |
+| `schema/pacer.sjon`, the score manifest, copied verbatim on 2026-12-13 | drift-gated by `tools/pacer_schema_drift.sh` against the sibling checkout |
 | The diagnostic-coverage audit script, adapted to tempura's one `Code` enum | `tools/audit_diagnostic_coverage.sh` |
 | The fuzz harness shape — a corpus on a plain invocation, Smith-generated inputs under the instrumented fuzzer, invariants that hold for arbitrary input | `src/fuzz.zig` |
 | The conventions: allocator-in, arena-backed owned value out, `pub const Error`, diagnostics-with-spans instead of errors, the golden-corpus discipline | throughout; stated in `src/root.zig`'s header and `CLAUDE.md` |

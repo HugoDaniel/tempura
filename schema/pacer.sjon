@@ -124,6 +124,20 @@
     :underlying vector
     :vector (vector-shape :element time-pos))
 
+  ; What a (trigger …) writes. `packet` is the four-lane event packet
+  ; (phase, count, gate, beats-since) truncated to the target's arity —
+  ; the default, and the only behavior before `:output` existed. `age`
+  ; writes ONE lane: the elapsed musical beats since the latest onset,
+  ; which is the packet's fourth component bit for bit — so it needs a
+  ; scalar target (a wider one is a pacer target_arity_mismatch with a
+  ; span on the `:output` value).
+  (value-kind :name trigger-output
+    :description "What a (trigger …) writes: packet (the four event lanes, truncated to the target's arity) or age (elapsed musical beats since the latest onset — scalar targets only)."
+    :underlying symbol
+    :members (member-set
+      (member :name packet :description "The event packet — phase, count, gate, beats-since — truncated to the target's component count. The default, and the only behavior before :output existed.")
+      (member :name age :description "Elapsed musical beats since the latest onset: the packet's fourth component alone. Requires a scalar target.")))
+
   ; ---- controls ----
   (value-kind :name control-id
     :description "Expression-environment binding name for a control. Unique per score; the reserved time names (t, tick, beat, bar, cycle, phase, bpm, dur) are rejected at load."
@@ -306,7 +320,7 @@
       (alt :keys [pattern])))
 
   (form :name trigger
-    :description "An event lane. At each frame it finds the last scheduled event <= the playhead and writes (phase, count, gate, beats-since) lanes truncated to the target's ncomp. The schedule is EITHER periodic (:every, phased by optional :offset) XOR an explicit ascending :at list — both keys are schema-optional so a missing/duplicated source, a non-positive :every, or an empty/unsorted :at surface as a pacer trigger_invalid diagnostic (with a span), not a bare SJON error."
+    :description "An event lane. At each frame it finds the last scheduled event <= the playhead and writes (phase, count, gate, beats-since) lanes truncated to the target's ncomp — or, with :output age, the beats-since lane alone. The schedule is EITHER periodic (:every, phased by optional :offset) XOR an explicit ascending :at list — both keys are schema-optional so a missing/duplicated source, a non-positive :every, or an empty/unsorted :at surface as a pacer trigger_invalid diagnostic (with a span), not a bare SJON error."
     (key :name target :type target-name
       :description "Resolved at load() against the ordered host registries, like a track's target.")
     (key :name every :type time-pos :optional true
@@ -315,6 +329,8 @@
       :description "Phase of the periodic schedule — event k lands at :offset + k*:every; defaults to 0. That default is the one this manifest cannot declare: a :default is unit-free, and dropping the unit off a time-pos would be silent — so it lives in Compile.zig. Meaningless without :every, hence :requires — an :offset beside an explicit :at is dependent_key_missing, not a silent no-op.")
     (key :name at :type time-pos-list :optional true
       :description "Explicit event positions, strictly ascending in time. Exclusive with :every.")
+    (key :name output :type trigger-output :optional true :default packet
+      :description "Which lanes the trigger writes. packet (the default) is the event packet truncated to the target's component count; age is beats-since alone — elapsed musical beats since the latest onset — and needs a scalar target. Either way the write is omitted before the first event.")
     ; The source COUNT is the schema's: neither is required_one_of_missing,
     ; both is mutually_exclusive_keys_present. What a count cannot see —
     ; a non-positive :every, an empty / unsorted / tied :at — stays a pacer
