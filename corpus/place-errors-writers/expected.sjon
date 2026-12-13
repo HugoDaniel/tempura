@@ -10,8 +10,8 @@
   (diag :code 109 :severity error :start 825 :end 852 :message "target zoom already has a curve writer from the bind of lane a; two curve writers on one target fight, and the later write wins")
   (diag :code 109 :severity error :start 855 :end 926 :message "target jumpPacket already has a trigger from the native notes lane native; a second event bind would fight it, and the later write wins"))
 (at :tick 0 :bar 0 :beat 0 :sub 0 :into-bar "0000000000000000" :sections [] :prev-cue none :next-cue none)
-(score :bytes 261 :sha256 "f07cd780ce10ef05c1a9076f2ce7553351290992dd47c4bd114515b43e7805b7" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.1.0
+(score :bytes 261 :sha256 "fb100a63d1b2b040959df4611e0e4eb8ae01d76ac6748a443846ae9dbdeeccd4" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| (transport :bpm 120 :meter [4 4] :dur 4bar :end hold)
 ;| (trigger :target jumpPacket :at [0bar])

@@ -14,9 +14,9 @@
   (lane :name lead :kind notes :onsets 4 :first 0 :last 738017280)
   (lane :name haze :kind curve :onsets 0 :first 0 :last 0)
   (lane :name spark :kind query :onsets 0 :first 0 :last 0))
-(score :bytes 1023 :sha256 "d117f996ec63950468e0cf35257b229096e01cd30f4a7e6d5544af59d7431206" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0
+(score :bytes 1023 :sha256 "1a9c9c67b0b86468207d907e37b75b1a9d9540281765356ea398903191a189fe" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0
   (diag :code 71 :severity warning :start 1037 :end 1070 :message "meter changes to [3 4] at bar 6; pacer keeps [4 4]; positions stay exact, bar/phase lanes drift from there"))
-;| ; exported from (unnamed) (conductor: none, 4 lanes, 2 sections) by tempura 0.1.0
+;| ; exported from (unnamed) (conductor: none, 4 lanes, 2 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| ; warning: meter changes to [3 4] at bar 6; pacer keeps [4 4]; positions stay exact, bar/phase lanes drift from there
 ;| (transport :bpm 96 :meter [4 4] :dur 30b :end hold)

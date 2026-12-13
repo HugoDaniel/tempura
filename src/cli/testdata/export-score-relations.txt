@@ -2,7 +2,7 @@
 # argv: export-score src/cli/testdata/relations.sjon 
 exit: 0
 --- stdout (1628 bytes)
-; exported from relations.sjon (conductor: none, 11 lanes, 3 sections) by tempura 0.1.0
+; exported from relations.sjon (conductor: none, 11 lanes, 3 sections) by tempura 0.2.0
 ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 (transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
 (tempo :at 4bar :bpm 166)

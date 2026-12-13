@@ -1,4 +1,4 @@
-; exported from native.sjon (conductor: none, 6 lanes, 2 sections) by tempura 0.1.0
+; exported from native.sjon (conductor: none, 6 lanes, 2 sections) by tempura 0.2.0
 ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 (transport :bpm 125 :meter [4 4] :dur 128bar :end loop)
 ; cue "bar 41" — bar 40

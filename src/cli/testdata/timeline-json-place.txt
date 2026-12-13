@@ -4,7 +4,7 @@ exit: 0
 --- stdout (9850 bytes)
 {
   "tempura": {
-    "version": "0.1.0",
+    "version": "0.2.0",
     "format": 1
   },
   "command": "timeline",

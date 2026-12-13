@@ -5,7 +5,7 @@
 //! in exactly the order plan 08 prints it:
 //!
 //! ```
-//! ; exported from impulsos.sjon (conductor: impulse-04.it, 12 lanes, 4 sections) by tempura 0.1.0
+//! ; exported from impulsos.sjon (conductor: impulse-04.it, 12 lanes, 4 sections) by tempura 0.2.0
 //! ; positions: 3 rounded (max 0.0000027b); onsets: 2 aggregated
 //! ; warning: meter changes to [3 4] at bar 32; pacer keeps [4 4] …
 //! (transport :bpm 125 :meter [4 4] :dur 128bar :end loop)
@@ -126,7 +126,7 @@ pub const Options = struct {
     /// What the header comment calls the document.
     source_name: []const u8 = "",
     /// What the header comment calls tempura.
-    version: []const u8 = "0.1.0",
+    version: []const u8 = "0.2.0",
 };
 
 /// One trigger the score emitted, and the pacer ticks its events land
@@ -1854,7 +1854,7 @@ test "score.exportScore: the native golden — plan 08's shape, line for line" {
     defer out.deinit();
 
     try testing.expectEqualStrings(
-        \\; exported from native.sjon (conductor: none, 4 lanes, 2 sections) by tempura 0.1.0
+        \\; exported from native.sjon (conductor: none, 4 lanes, 2 sections) by tempura 0.2.0
         \\; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 1 aggregated
         \\(transport :bpm 125 :meter [4 4] :dur 4bar :end loop)
         \\; cue "the drop" — bar 2
@@ -2586,7 +2586,7 @@ test "score.exportScore: an SMF-conducted document names its conductor and takes
     defer out.deinit();
 
     try testing.expectEqualStrings(
-        \\; exported from smf.sjon (conductor: impulse.mid, 2 lanes, 0 sections) by tempura 0.1.0
+        \\; exported from smf.sjon (conductor: impulse.mid, 2 lanes, 0 sections) by tempura 0.2.0
         \\; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
         \\; curve keys: 5 → 5 within eps 0.007874016
         \\(transport :bpm 125 :meter [4 4] :dur 2bar :end hold)

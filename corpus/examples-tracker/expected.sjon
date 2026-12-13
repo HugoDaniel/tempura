@@ -13,8 +13,8 @@
   (lane :name chord :kind notes :onsets 3 :first 0 :last 0)
   (lane :name sweep :kind curve :onsets 0 :first 0 :last 0)
   (lane :name hats :kind query :onsets 0 :first 0 :last 0))
-(score :bytes 881 :sha256 "80150aae216e945b02947d9e883faa5436b226ec1963a158da7b2fe3b541a2aa" :meter [4 4] :seconds-mode false :aggregated 2 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 4 lanes, 2 sections) by tempura 0.1.0
+(score :bytes 881 :sha256 "956e174f181f123dac6863c90752d9aa9236410f0b6f66c5022727864d4416c2" :meter [4 4] :seconds-mode false :aggregated 2 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 4 lanes, 2 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 2 aggregated
 ;| (transport :bpm 125 :meter [4 4] :dur 4bar :end loop)
 ;| (tempo :at 2bar :bpm 140)

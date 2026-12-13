@@ -6,9 +6,9 @@
   (bars :count 3 :last-start 369008640)
   (length :tick 369008640 :end hold :loop-secs "4010000000000000")
   (lane :name jump.launch :kind events :onsets 0 :first 0 :last 0))
-(score :bytes 413 :sha256 "92facc631f449bcb3e2c80080557f2ec7e27c020596bef08964d951e2d03a27d" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0
+(score :bytes 413 :sha256 "7ec14be2d5d90c7ae8b8884ab9fddbdcac059f6d4e4afc9f819ad2135cd7f21a" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0
   (diag :code 110 :severity warning :start 411 :end 482 :message "the events lane jump.launch places no onset that survives quantization, so only its idle writer is emitted"))
-;| ; exported from (unnamed) (conductor: none, 0 lanes, 0 sections) by tempura 0.1.0
+;| ; exported from (unnamed) (conductor: none, 0 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| ; warning: the events lane jump.launch places no onset that survives quantization, so only its idle writer is emitted
 ;| (transport :bpm 120 :meter [4 4] :dur 2bar :end hold)

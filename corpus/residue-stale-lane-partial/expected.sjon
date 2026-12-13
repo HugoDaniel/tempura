@@ -20,8 +20,8 @@
 ;| (meter-point :at 0bar :sig [4 4])
 ;|
 ;| (lane :name kit :kind notes :from song :track 2 :ch [1 2])
-(score :bytes 257 :sha256 "874dbef6c9ae3a0cc19c0ae5b1b000f09a4942b21bc8134891db80d55302867e" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.1.0
+(score :bytes 257 :sha256 "97a0aca982283899d015727b789a32c0a23ed09c28a54c0a949c1ac2d9febbd7" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| (transport :bpm 120 :meter [4 4] :dur 1bar :end hold)
 ;| (trigger :target kit :at [0bar 2b])

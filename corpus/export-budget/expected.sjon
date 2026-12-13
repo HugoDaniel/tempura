@@ -6,9 +6,9 @@
   (bars :count 2 :last-start 184504320)
   (length :tick 184504320 :end hold :loop-secs "4000000000000000")
   (lane :name glow :kind curve :onsets 0 :first 0 :last 0))
-(score :bytes 523 :sha256 "f8f714c645d5677e0970e49bb6899e768a36b193b76ac4003d54a0d4b3c8fdaf" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0
+(score :bytes 523 :sha256 "95d82e0d7a834f91a0ec6a71beee58297b8821036f234f2a1c9482991de8a2f7" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0
   (diag :code 86 :severity warning :start 560 :end 772 :message "lane glow prints 4 keys, past --max-keys-per-track 2 (pacer holds 4096 across the score)"))
-;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.1.0
+;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| ; warning: lane glow prints 4 keys, past --max-keys-per-track 2 (pacer holds 4096 across the score)
 ;| (transport :bpm 120 :meter [4 4] :dur 1bar :end hold)

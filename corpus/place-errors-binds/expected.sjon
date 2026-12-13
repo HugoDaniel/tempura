@@ -9,7 +9,7 @@
   (diag :code 104 :severity error :start 645 :end 853 :message "phrase jump has a lane second that this placement does not bind; every lane of a placed phrase is bound")
   (diag :code 105 :severity error :start 822 :end 852 :message "phrase lane calc is a computed formula lane, and a placement places lanes with content, never a computed one"))
 (at :tick 0 :bar 0 :beat 0 :sub 0 :into-bar "0000000000000000" :sections [] :prev-cue none :next-cue none)
-(score :bytes 221 :sha256 "33d80377558f929c1c9f994be0d7cbc83b909b5ff94dbdd3873d314b7a4a3cf9" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 0 lanes, 0 sections) by tempura 0.1.0
+(score :bytes 221 :sha256 "44fa58a4e5b6eb7a2afc1d1a4e4a2f10effecbe75d1616f4ad26489905124f46" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 0 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| (transport :bpm 120 :meter [4 4] :dur 4bar :end hold)

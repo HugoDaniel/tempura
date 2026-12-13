@@ -11,9 +11,9 @@
   (diag :code 102 :severity error :start 476 :end 521 :message "the events lane 'root' is at the timeline's root; point events write through the target a (place …) binds them to, so this lane writes nothing")
   (diag :code 101 :severity error :start 555 :end 569 :message "an event is content only an events lane holds, and this is a notes lane"))
 (at :tick 0 :bar 0 :beat 0 :sub 0 :into-bar "0000000000000000" :sections [] :prev-cue none :next-cue none)
-(score :bytes 375 :sha256 "89dd50fe054a2d809947603fa55d2814dc47d7b972287157b04374e49acf3fd3" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0
+(score :bytes 375 :sha256 "420ce074c195b0039e5eaf23d6c2ef00fb87b95a92943f6ca62f409877a4e3f5" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0
   (diag :code 102 :severity error :start 476 :end 521 :message "the events lane 'root' is at the timeline's root; point events write through the target a (place …) binds them to, so this lane writes nothing"))
-;| ; exported from (unnamed) (conductor: none, 2 lanes, 0 sections) by tempura 0.1.0
+;| ; exported from (unnamed) (conductor: none, 2 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| ; error: the events lane 'root' is at the timeline's root; point events write through the target a (place …) binds them to, so this lane writes nothing
 ;| (transport :bpm 120 :meter [4 4] :dur 4bar :end hold)

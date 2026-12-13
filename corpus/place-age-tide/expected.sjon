@@ -22,8 +22,8 @@
   (lane :name jump.launch :kind events :onsets 3 :first 1060899840 :last 1798917120)
   (lane :name jump.return-home :kind curve :onsets 0 :first 0 :last 0)
   (lane :name jump.launch :kind events :onsets 3 :first 1060899840 :last 1798917120))
-(score :bytes 1823 :sha256 "1df9353b6a6c319d018d4c64f6079a22e11b7576dd9e00a1c66c67d6b620febc" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 8 lanes, 3 sections) by tempura 0.1.0
+(score :bytes 1823 :sha256 "bd374bf5d69842efa528e1cb87a6f0fadbc7ceec0acc14c7df3d243d97512fd3" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 8 lanes, 3 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| ; needs pacer 0.3.0 or newer: a scalar :output age trigger has no earlier spelling
 ;| (transport :bpm 120 :meter [4 4] :dur 13bar :end hold)

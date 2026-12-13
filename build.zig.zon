@@ -1,7 +1,7 @@
 .{
     .fingerprint = 0xa26946ceadbdb1e8,
     .name = .tempura,
-    .version = "0.1.0",
+    .version = "0.2.0",
     .minimum_zig_version = "0.16.0",
     .dependencies = .{
         // SJON: the substrate — parser, validator, `Expr`, the `Pattern`

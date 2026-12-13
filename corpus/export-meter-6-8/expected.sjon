@@ -6,8 +6,8 @@
   (bars :count 2 :last-start 138378240)
   (length :tick 138378240 :end hold :loop-secs "3FF70A3D70A3D70A")
   (lane :name hit :kind notes :onsets 3 :first 0 :last 46126080))
-(score :bytes 288 :sha256 "c2e663b3ecae36b49027760fb2892a5817bfbd742d1995395a3ca7cd0cd9bd83" :meter [6 8] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.1.0
+(score :bytes 288 :sha256 "adb0eef76efed95bcf39f37c6c39a0e63b861f40d61a2b05269ec69b5299b908" :meter [6 8] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| (transport :bpm 250 :meter [6 8] :dur 1bar :end hold)
 ;| (trigger :target hit :at [0bar 1b 2b])

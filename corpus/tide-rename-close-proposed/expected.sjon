@@ -21,8 +21,8 @@
   (lane :name rest :kind curve :onsets 0 :first 0 :last 0)
   (lane :name jump.launch :kind events :onsets 3 :first 1060899840 :last 1798917120)
   (lane :name jump.return-home :kind curve :onsets 0 :first 0 :last 0))
-(score :bytes 1622 :sha256 "7c9554a2b1e76b0fb3c2fa64d4cbfd8ccb07d878a93eee2600e05d5a1e40e051" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 8 lanes, 3 sections) by tempura 0.1.0
+(score :bytes 1622 :sha256 "8d84c36ec7f094f62d5a68389ebecc2e905bc233c09fc2a21a3d4212f801ccc3" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 8 lanes, 3 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| (transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
 ;| (tempo :at 4bar :bpm 166)

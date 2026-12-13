@@ -19,8 +19,8 @@
 ;| (meter-point :at 0bar :sig [4 4])
 ;|
 ;| (lane :name kick :kind notes :from song :track 2 :ch 1)
-(score :bytes 258 :sha256 "935232132cd7c0491128da7f3b8c33da6eba7f699cc9f2615e8672dff9b5a274" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.1.0
+(score :bytes 258 :sha256 "a42c70c63f83c7dca9808bd2c2c83a3bed661f78ac0608efd3627d3580ef114a" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| (transport :bpm 120 :meter [4 4] :dur 1bar :end hold)
 ;| (trigger :target kick :at [0bar 2b])

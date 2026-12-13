@@ -2,7 +2,7 @@
 # argv: export-score src/cli/testdata/place-age.sjon 
 exit: 0
 --- stdout (1828 bytes)
-; exported from place-age.sjon (conductor: none, 8 lanes, 3 sections) by tempura 0.1.0
+; exported from place-age.sjon (conductor: none, 8 lanes, 3 sections) by tempura 0.2.0
 ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ; needs pacer 0.3.0 or newer: a scalar :output age trigger has no earlier spelling
 (transport :bpm 120 :meter [4 4] :dur 13bar :end hold)

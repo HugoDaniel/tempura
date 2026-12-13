@@ -21,8 +21,8 @@
   (lane :name launch :kind notes :onsets 3 :first 1060899840 :last 1798917120)
   (lane :name return-home :kind curve :onsets 0 :first 0 :last 0)
   (lane :name rest :kind curve :onsets 0 :first 0 :last 0))
-(score :bytes 1582 :sha256 "14a0e0ff6cba164e7dce9749dfd41aec83c5d4de3687de5235171aaf4244fa1c" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 11 lanes, 3 sections) by tempura 0.1.0
+(score :bytes 1582 :sha256 "1d5d501f23d8fe378b29f7623c5165e59ec48a356961bbc3c8b967e9d0c74f99" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 11 lanes, 3 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| (transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
 ;| (tempo :at 4bar :bpm 166)

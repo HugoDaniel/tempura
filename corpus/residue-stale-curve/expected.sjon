@@ -21,8 +21,8 @@
 ;| (meter-point :at 0bar :sig [4 4])
 ;|
 ;| (lane :name glow :kind curve :from song :track 2 :ch 1 :cc 74)
-(score :bytes 493 :sha256 "0b86eaa010802c8d0ba3f29513c931f67242e0d0f51f7b31c711672a3d2eb7a3" :meter [4 4] :seconds-mode false :aggregated 0 :hints 1)
-;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.1.0
+(score :bytes 493 :sha256 "8d2b52749f039757ca6e1e29a6b65de68a8a151c132d21c1c18073c91829e793" :meter [4 4] :seconds-mode false :aggregated 0 :hints 1)
+;| ; exported from (unnamed) (conductor: none, 1 lanes, 0 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| ; curve keys: 8 → 5 within eps 0.007874016
 ;| (transport :bpm 120 :meter [4 4] :dur 1bar :end hold)

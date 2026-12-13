@@ -66,8 +66,8 @@
 ;|     (keyframe :at 0bar :value 0 :ease hold)
 ;|     (keyframe :at 5q :value 0 :ease hold)
 ;|     (keyframe :at 7q :value 1 :ease in-out-cubic)))
-(score :bytes 1622 :sha256 "5b1b3b777040ab8d09684d5bded8cc41b2ed25fce8263915a4c3f94e90d07fff" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
-;| ; exported from (unnamed) (conductor: none, 8 lanes, 3 sections) by tempura 0.1.0
+(score :bytes 1622 :sha256 "b292205f2520e62e66fb50b1e09daa00f5db355254be3caabfa9cdc36b48b874" :meter [4 4] :seconds-mode false :aggregated 0 :hints 0)
+;| ; exported from (unnamed) (conductor: none, 8 lanes, 3 sections) by tempura 0.2.0
 ;| ; positions: 0 rounded (max 0b), durations: 0 rounded (max 0b); onsets: 0 aggregated
 ;| (transport :bpm 120 :meter [4 4] :dur 13bar :end hold)
 ;| (tempo :at 4bar :bpm 166)
