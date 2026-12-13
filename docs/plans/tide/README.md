@@ -1,6 +1,6 @@
 # Tide · Musical relationships and shared placements
 
-Draft implementation brief · 12 December 2026 · Tempura base `7c7aac9`
+Implementation brief · 12 December 2026 · Tempura base `7c7aac9` · **complete on tempura's side 13 December 2026** — see [handoff.md](handoff.md) and the status note at the end
 
 **Goal.** Move one section start from 24b to 26b. The camera, formation changes, launch triggers and return curves follow. The drum stays at 24b, the conductor changes tempo at 16b and the piece ends at 52b. Editing the shared phrase changes all three answers. The first release must work with existing packet triggers.
 
@@ -65,3 +65,12 @@ Compare the proposed export to the absolute twin by resolved positions, ordered 
 ## Risks and open questions
 
 The first risk is accidentally gating global pickups by a scene. The second is losing origins during repeat expansion. Test both before adding shorthand. If the pinned SJON schema cannot represent a required union, isolate a minimal schema case and report it separately.
+
+## Status — 13 December 2026
+
+Complete on tempura's side. Every slice above is implemented, and the acceptance runs green on it: `node docs/plans/tide/accept.mjs` prints `accept: 8 passed, 0 failed`, native and wasm, through the published Pacer 0.3.0 driver — the scalar age that §3 deferred until Pacer advertised it is in. The three edited documents are not checked in: the edit engine makes them on every run, and the rename is one transaction whose undo is proven.
+
+- [handoff.md](handoff.md) is the handoff the last paragraph of "Acceptance" asks for: the versioned resolution and origin interfaces, sample exports, the diagnostics, the tested revisions, the remaining skips, and the rulings taken for review.
+- `accept.mjs` runs the acceptance. `edits.mjs` makes the edits and proves the undo; `age-proof.mjs` proves the scalar age; `kit.mjs` loads the one driver they share. `check.mjs` is as it was.
+- `proposed.sjon` is supported syntax now, and is the design input the three edits are made from.
+- Nothing in Animader consumes the new surfaces yet, and the sibling composition test still needs an Animader checkout (`TEMPURA_ANIMADER`).
