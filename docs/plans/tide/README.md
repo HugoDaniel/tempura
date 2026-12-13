@@ -70,7 +70,7 @@ The first risk is accidentally gating global pickups by a scene. The second is l
 
 Complete on tempura's side. Every slice above is implemented, and the acceptance runs green on it: `node docs/plans/tide/accept.mjs` prints `accept: 8 passed, 0 failed`, native and wasm, through the published Pacer 0.3.0 driver — the scalar age that §3 deferred until Pacer advertised it is in. The three edited documents are not checked in: the edit engine makes them on every run, and the rename is one transaction whose undo is proven.
 
-- [handoff.md](handoff.md) is the handoff the last paragraph of "Acceptance" asks for: the versioned resolution and origin interfaces, sample exports, the diagnostics, the tested revisions, the remaining skips, and the rulings taken for review.
+- [handoff.md](handoff.md) is the handoff the last paragraph of "Acceptance" asks for: the versioned resolution and origin interfaces, sample exports, the diagnostics, the tested revisions, how far integration is tested and what is left, and the rulings taken for review.
 - `accept.mjs` runs the acceptance. `edits.mjs` makes the edits and proves the undo; `age-proof.mjs` proves the scalar age; `kit.mjs` loads the one driver they share. `check.mjs` is as it was.
 - `proposed.sjon` is supported syntax now, and is the design input the three edits are made from.
-- Nothing in Animader consumes the new surfaces yet, and the sibling composition test still needs an Animader checkout (`TEMPURA_ANIMADER`).
+- Nothing in Animader consumes the new surfaces yet. Against the Animader checkout at `c489e66`, on `main`'s own checkout, the composition test ran for real — zero diagnostics — and no head collides with a sibling vocabulary; on a machine without those checkouts both skip loudly (`TEMPURA_ANIMADER` names one).

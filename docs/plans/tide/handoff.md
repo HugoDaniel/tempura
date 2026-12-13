@@ -10,14 +10,15 @@ As the brief states it, and as this work kept it: **Tempura** owns musical
 relationships, event schedules, placements, bindings and export. **Pacer**
 owns trigger evaluation. **Animader** owns root aggregation, picture binding,
 playback and cross-tool packed comparisons at every host sample. Nothing here
-binds a picture, aggregates a root or plays anything, and no Animader checkout
-was used.
+binds a picture, aggregates a root or plays anything. The implementation
+used no Animader checkout; the gate on `main` reads its manifests, and says
+what it found under "Integration" below.
 
 ## Tested revisions
 
 | What | Revision |
 |---|---|
-| tempura | base `7c7aac9`; on `main` as four commits — `539b04a` (Pacer 0.3.0 compatibility), `2a4c9bf` (the wasm size ceiling), `70f0551` (Tide), and the one that adds this record and the plan's status notes, which changes no code |
+| tempura | base `7c7aac9`; on `main` as `539b04a` (Pacer 0.3.0 compatibility), `2a4c9bf` (the wasm size ceiling), `70f0551` (Tide), and two commits that change no code: the handoff and status notes, and the sibling results measured on `main` |
 | Pacer | `@mr_hugo/pacer` 0.3.0 at `782bbfe`, `pacer.wasm` sha256 `5f6449aae818b84897eea478d6ded3acb6f1fe6197d314872500a29e862158a9`; its manifest mirrored verbatim in `schema/pacer.sjon`; a development-only dependency (`npm/tempura/pacer-pin.json`) |
 | SJON | 1.5.0 at `eb63b3fc` (`build.zig.zon`) |
 | Animader | `c489e66`, the source of [absolute/](absolute/) |
@@ -79,15 +80,18 @@ The scalar age, on every proposed case's own document with the bind
   after the final one: exactly 13 at 52b under `:end hold` with the tempo
   map, where it stays.
 
-The repository gate on the same tree, 13 December 2026:
+The repository gate on the same tree, 13 December 2026 — run first in a
+worktree with no sibling repository beside it, then again on `main`'s own
+checkout, where the siblings are:
 
 | Gate | Result |
 |---|---|
-| `tools/zt verify` | exit 0 — 1225 of 1227 Zig tests (the 2 skipped are the sibling cross-checks, which this worktree has no sibling to run against), all 122 corpus cases, the CLI goldens, the generated language page, the landing and position-map proofs, lint clean, `tempura.wasm` at 1,586,566 bytes against a ceiling of 1,745,223 |
+| `tools/zt verify` | exit 0 both times — all 1227 Zig tests on `main` (1225 in the worktree, where the 2 sibling cross-checks have nothing to check against and skip, loudly), all 122 corpus cases, the CLI goldens, the generated language page, the landing and position-map proofs, lint clean, `tempura.wasm` at 1,586,566 bytes against a ceiling of 1,745,223 |
 | `node --test` in `npm/tempura` | 210 of 210 |
 | `tools/zt audit-diagnostics` | `Covered: 117/118  Pending: 1  Missing: 0` (the pending one predates Tide) |
-| `tools/zt fuzz` | exit 0 — 1088 passed, 2 skipped |
+| `tools/zt fuzz` | exit 0 — 1088 passed, 2 skipped (in the worktree) |
 | `biome check`, `tsc --noEmit` | clean |
+| `node docs/plans/tide/accept.mjs` | `accept: 8 passed, 0 failed` — on both checkouts |
 
 ## What a host reads
 
@@ -287,19 +291,32 @@ A landmark no form declares outside an expression stays SJON's own
 - **A score with a scalar age needs pacer 0.3.0 or newer**, and its header
   says so. A packet-only export spells no `:output` and loads on 0.2.0.
 
-## Remaining skips
+## Integration, as far as tempura's gate reaches
 
-- `sibling-heads` and `sibling-compose` did not run: no sibling repository
-  is checked out beside this worktree, and there is no Animader checkout.
-  The composition test stays available through `TEMPURA_ANIMADER`.
-- The gate's manifest drift leg printed `copy trusted`, for the same
-  reason — no Pacer checkout at `../pacer`. It was compared by hand the same
-  day: `schema/pacer.sjon` is byte-identical to the Pacer checkout's
-  manifest (sha256 `cebd0689…` on both, at `55e19c5`, "release: prepare
-  Pacer 0.3.0").
-- Nothing in Animader consumes the new sections or the companion yet, and
-  root aggregation, picture binding, playback and the packed comparisons
-  were not exercised here — they are Animader's.
+The work was done in a worktree with no sibling repository beside it, where
+three legs of the gate say so and skip. On `main`'s own checkout, after the
+merge, all three ran for real and passed:
+
+- **The manifest is the Pacer checkout's.** `schema/pacer.sjon` matches
+  `../pacer/schema/pacer.sjon` byte for byte (sha256 `cebd0689…` on both).
+- **No head collides with a sibling vocabulary.** Against the two sibling
+  manifests on that machine — pngine's and Animader's data schema — with
+  Tide's new global heads `start`, `end`, `at-cue`, `place`, `bind` and
+  `event` among those checked.
+- **Animader's manifests compose with tempura's, with zero diagnostics.**
+  `bridge`, `machine`, `piece`, `session` and `world` at `c489e66`, the
+  revision [absolute/](absolute/) came from, preload beside the timeline
+  vocabulary.
+
+That is where tempura's own gate stops. What it does not reach:
+
+- Nothing in Animader *consumes* `'TCID'`, `'TEND'`, `'TREL'`, `'TPLC'` or
+  `'TPOR'` yet, and root aggregation, picture binding, playback and the
+  cross-tool packed comparisons at every host sample were not exercised —
+  they are Animader's.
+- A machine without those checkouts still skips the two cross-checks,
+  loudly; `TEMPURA_ANIMADER` names an Animader checkout for the composition
+  one.
 - Bars, elapsed units and variable-meter traversal in offsets are deferred,
   as the brief defers them, until each is tested on its own.
 
